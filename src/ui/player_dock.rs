@@ -63,6 +63,7 @@ pub fn player_dock() -> impl IntoElement {
 
 fn player_button(glyph: &'static str, label: &'static str) -> impl IntoElement {
     button()
+        .disabled(true)
         .accessibility_label(label)
         .on_press(|| {})
         .size(px(34.0))
@@ -71,8 +72,10 @@ fn player_button(glyph: &'static str, label: &'static str) -> impl IntoElement {
         .rounded_full()
         .text_color(move || theme().foreground)
         .hover(|style| style.bg(move || theme().accent))
-        .active(|style| style.opacity(0.7))
+        .active(|style| style.opacity(ui::motion::PRESS_STRONG_OPACITY))
+        .disabled_style(|style| style.opacity(0.45))
         .transition_colors()
         .duration(ui::motion::FAST_MS)
+        .focus_visible(ui::focus_ring)
         .child(text(glyph))
 }

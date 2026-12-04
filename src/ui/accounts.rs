@@ -1,6 +1,6 @@
-//! Top-right MetaBrainz Accounts button and anchored popover for session-only connections.
+//! Top-right MetaBrainz Accounts button and anchored popover.
 
-use nsh_base::{Input, PopoverEvent, button, input, popover, theme};
+use nsh_base::{PopoverEvent, button, theme};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -8,10 +8,13 @@ use crate::{
     ui,
 };
 
+const LISTENBRAINZ_SETUP_URL: &str = "https://listenbrainz.org/settings/";
+const LISTENBRAINZ_SETUP_LINK_LABEL: &str = "Get User Token on ListenBrainz ↗";
+
 pub fn accounts_button() -> impl IntoElement {
     let open = signal(false);
 
-    popover()
+    ui::styled_popover()
         .open(move || Some(open.get()))
         .on_open_change(move |event: &PopoverEvent| {
             if let PopoverEvent::OpenChange(next, _) = *event {
@@ -19,7 +22,6 @@ pub fn accounts_button() -> impl IntoElement {
             }
         })
         .align(Align::End)
-        .offset(px(6.0))
         .trigger(
             button()
                 .accessibility_label("MetaBrainz accounts")
@@ -40,7 +42,7 @@ pub fn accounts_button() -> impl IntoElement {
                     }
                 })
                 .hover(|style| style.bg(move || theme().accent))
-                .active(|style| style.opacity(0.82))
+                .active(|style| style.opacity(ui::motion::PRESS_SUBTLE_OPACITY))
                 .transition_colors()
                 .duration(ui::motion::FAST_MS)
                 .focus_visible(ui::focus_ring)
@@ -97,11 +99,6 @@ fn accounts_popover_content() -> impl IntoElement {
     view()
         .w(px(396.0))
         .max_w(px(440.0))
-        .rounded_lg()
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().popover)
-        .shadow_md()
         .p_4()
         .gap_3()
         .child(
@@ -115,13 +112,7 @@ fn accounts_popover_content() -> impl IntoElement {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
-                )
-                .child(ui::badge("Session only")),
-        )
-        .child(
-            text("Connect MusicBrainz first — CritiqueBrainz and ListenBrainz reuse your browser login. Tokens stay in memory only.")
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(
             scroll().w_full().max_h(px(460.0)).child(
@@ -138,6 +129,15 @@ fn accounts_popover_content() -> impl IntoElement {
 fn service_card(service: Service) -> impl IntoElement {
     let expanded = signal(false);
     let lb_token = signal(String::new());
+
+    if !service.is_oauth() {
+        effect(move || {
+            if matches!(auth::status(service), ServiceStatus::Connected { .. }) {
+                lb_token.set(String::new());
+                expanded.set(false);
+            }
+        });
+    }
 
     let start_connect = move || {
         if service.is_oauth() {
@@ -202,7 +202,11 @@ fn service_header_action(
             },
             move || {
                 let label = format!("Connect {}", service.name());
-                compact_outline_button("Connect", label, start_connect)
+                ui::outline_button("Connect", start_connect)
+                    .expanded(move || (!service.is_oauth()).then(|| expanded.get()))
+                    .accessibility_label(label)
+                    .h_7()
+                    .px_2p5()
             },
         ))
         .child(when(
@@ -239,7 +243,12 @@ fn service_status_line(service: Service) -> impl IntoElement {
             move || {
                 text(move || match auth::status(service) {
                     ServiceStatus::Connected { username } => {
-                        SharedString::from(format!("Connected as @{username}"))
+                        let trimmed = username.trim();
+                        if trimmed.is_empty() || trimmed == "Connected" {
+                            SharedString::from("Connected")
+                        } else {
+                            SharedString::from(format!("Connected as @{trimmed}"))
+                        }
                     }
                     _ => SharedString::default(),
                 })
@@ -281,15 +290,22 @@ fn listenbrainz_setup_drawer(
         .border_t_1()
         .border_color(move || theme().border)
         .child(ui::external_link(
-            Service::ListenBrainz.setup_link_label(),
-            Service::ListenBrainz.setup_url(),
+            LISTENBRAINZ_SETUP_LINK_LABEL,
+            LISTENBRAINZ_SETUP_URL,
         ))
-        .child(credential_input(
-            token,
-            "Paste ListenBrainz User Token",
-            true,
-            submit,
-        ))
+        .child(
+            ui::text_input(token, "Paste ListenBrainz User Token")
+                .on_submit(move |_: &str| submit())
+                .masked(true)
+                .h_8()
+                .w_full()
+                .px_2()
+                .text_xs()
+                .rounded(move || theme().radius)
+                .border_1()
+                .border_color(move || theme().input)
+                .focus(|style| style.border_color(move || theme().ring)),
+        )
         .child(
             view()
                 .flex_row()
@@ -308,7 +324,7 @@ fn listenbrainz_setup_drawer(
                         .justify_center()
                         .rounded(move || theme().radius)
                         .bg(move || theme().primary)
-                        .active(|style| style.opacity(0.82))
+                        .active(|style| style.opacity(ui::motion::PRESS_SUBTLE_OPACITY))
                         .disabled_style(|style| style.opacity(0.5))
                         .transition_colors()
                         .duration(ui::motion::FAST_MS)
@@ -320,59 +336,5 @@ fn listenbrainz_setup_drawer(
                                 .text_color(move || theme().primary_foreground),
                         ),
                 ),
-        )
-}
-
-fn credential_input(
-    value: Signal<String>,
-    placeholder: &'static str,
-    masked: bool,
-    on_submit: impl Fn() + 'static,
-) -> Input {
-    input()
-        .value(move || value.get())
-        .on_change(move |text: &str| value.set(text.to_owned()))
-        .on_submit(move |_: &str| on_submit())
-        .placeholder(placeholder)
-        .placeholder_color(|| color(theme().muted_foreground))
-        .caret_color(|| color(theme().primary))
-        .text_color(move || theme().foreground)
-        .masked(masked)
-        .h_8()
-        .w_full()
-        .px_2()
-        .text_xs()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(move || theme().input)
-        .focus(|style| style.border_color(move || theme().ring))
-}
-
-fn compact_outline_button(
-    label: &'static str,
-    a11y_label: String,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .on_press(on_press)
-        .accessibility_label(a11y_label)
-        .h_7()
-        .px_2p5()
-        .items_center()
-        .justify_center()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().background)
-        .hover(|style| style.bg(move || theme().accent))
-        .active(|style| style.opacity(0.82))
-        .transition_colors()
-        .duration(ui::motion::FAST_MS)
-        .focus_visible(ui::focus_ring)
-        .child(
-            text(label)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground),
         )
 }

@@ -6,7 +6,8 @@ pub mod provider;
 mod transform;
 pub mod types;
 
-pub use transform::normalize_aliases;
+pub use transform::{merge_discography, normalize_aliases};
+pub(crate) use transform::{extract_review_votes, format_review_date, normalize_star_rating};
 
 use std::{future::Future, sync::OnceLock};
 
@@ -16,8 +17,8 @@ use toasty::Db;
 use self::{
     provider::{MusicBrainzProvider, ProviderError},
     types::{
-        ArtistResponse, EditionsPage, Filters, ReleaseGroupReviewSummary, ReleaseResponse,
-        ReviewSort, ReviewsResponse, SearchRequest, SearchResponse, Target,
+        ArtistReleaseGroupsPage, ArtistResponse, EditionsPage, Filters, ReleaseGroupReviewSummary,
+        ReleaseResponse, ReviewSort, ReviewsResponse, SearchRequest, SearchResponse, Target,
     },
 };
 
@@ -33,16 +34,17 @@ where
     Fut: Future<Output = Result<T, String>> + Send,
 {
     background(async move {
-        let database = crate::db::connect()
-            .await
-            .map_err(|_| "Local cache is unavailable".to_owned())?;
+        let database = crate::db::connect().await.map_err(|error| {
+            log::error!("local cache init failed: {error:#}");
+            "Local cache is unavailable".to_owned()
+        })?;
         f(shared_provider(), database).await
     })
     .await
     .map_err(|_| "Catalog request failed.".to_owned())?
 }
 
-/// Fetches artist details and discography off the UI engine thread.
+/// Fetches artist details and initial discography page off the UI engine thread.
 pub async fn artist(id: String) -> Result<ArtistResponse, String> {
     run_catalog(move |provider, mut database| async move {
         provider
@@ -51,6 +53,23 @@ pub async fn artist(id: String) -> Result<ArtistResponse, String> {
             .map_err(|error| match error {
                 ProviderError::NotFound => "Artist not found".into(),
                 _ => "Artist details could not be loaded.".into(),
+            })
+    })
+    .await
+}
+
+/// Fetches a page of release groups for an artist off the UI engine thread.
+pub async fn artist_release_groups(
+    artist_id: String,
+    offset: usize,
+) -> Result<ArtistReleaseGroupsPage, String> {
+    run_catalog(move |provider, mut database| async move {
+        provider
+            .artist_release_groups(&mut database, &artist_id, offset)
+            .await
+            .map_err(|error| match error {
+                ProviderError::RateLimited => "MusicBrainz is temporarily rate limited.".into(),
+                _ => "More releases could not be loaded.".into(),
             })
     })
     .await
@@ -75,12 +94,11 @@ pub async fn release(id: String, group: bool) -> Result<ReleaseResponse, String>
 /// Fetches a page of editions for a release group off the UI engine thread.
 pub async fn release_editions(
     release_group_id: String,
-    master_release_id: String,
     offset: usize,
 ) -> Result<EditionsPage, String> {
     run_catalog(move |provider, mut database| async move {
         provider
-            .release_editions(&mut database, &release_group_id, &master_release_id, offset)
+            .release_editions(&mut database, &release_group_id, offset)
             .await
             .map_err(|error| match error {
                 ProviderError::RateLimited => "MusicBrainz is temporarily rate limited.".into(),
@@ -122,11 +140,25 @@ pub async fn release_review_summary(
     .await
 }
 
-/// Searches the catalog off the UI engine thread.
-pub async fn search(
+/// Evicts cached CritiqueBrainz review summary and all cached review pages for a release group.
+pub async fn invalidate_release_reviews(release_group_id: String) {
+    let _ = run_catalog(move |_provider, mut database| async move {
+        let summary_key = format!("critiquebrainz-review-summary:{release_group_id}");
+        let _ = cache::remove(&mut database, &summary_key).await;
+        let prefix = format!("critiquebrainz-reviews:{release_group_id}:");
+        let _ = cache::remove_prefix(&mut database, &prefix).await;
+        Ok(())
+    })
+    .await;
+}
+
+/// Searches a page of the catalog off the UI engine thread.
+pub async fn search_page(
     query: String,
     target: Target,
     filters: Filters,
+    limit: usize,
+    offset: usize,
 ) -> Result<SearchResponse, String> {
     run_catalog(move |provider, mut database| async move {
         provider
@@ -136,7 +168,8 @@ pub async fn search(
                     query: Some(query),
                     target: Some(target),
                     filters: Some(filters),
-                    ..Default::default()
+                    limit: Some(limit),
+                    offset: Some(offset),
                 },
             )
             .await

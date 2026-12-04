@@ -13,11 +13,10 @@ use std::{
 
 use tokio::sync::oneshot;
 
-use super::pkce::url_decode;
-
 pub const DEFAULT_CALLBACK_PORT: u16 = 43821;
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Returns the local OAuth callback port: runtime `OAUTH_CALLBACK_PORT`, then
 /// compile-time `OAUTH_CALLBACK_PORT`, falling back to [`DEFAULT_CALLBACK_PORT`].
@@ -45,13 +44,29 @@ pub enum CallbackResult {
 
 /// Handle to an in-flight loopback listener; dropping or calling `cancel()` stops it.
 pub struct CallbackListener {
+    #[cfg(test)]
+    bound_port: u16,
     cancelled: Arc<AtomicBool>,
     rx: Option<oneshot::Receiver<CallbackResult>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CallbackListener {
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.bound_port
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Signals the listener thread to stop and waits for it to exit so the bound port is freed.
+    pub fn cancel_and_wait(mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 
     pub fn take_receiver(&mut self) -> Option<oneshot::Receiver<CallbackResult>> {
@@ -87,7 +102,7 @@ pub fn start_listener(
     let cancel_flag = Arc::clone(&cancelled);
     let (tx, rx) = oneshot::channel();
 
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(format!("oauth-callback-{bound_port}"))
         .spawn(move || {
             let deadline = Instant::now() + LISTEN_TIMEOUT;
@@ -119,8 +134,11 @@ pub fn start_listener(
         .map_err(|error| format!("Could not start callback thread: {error}"))?;
 
     Ok(CallbackListener {
+        #[cfg(test)]
+        bound_port,
         cancelled,
         rx: Some(rx),
+        handle: Some(handle),
     })
 }
 
@@ -131,7 +149,7 @@ fn handle_connection(
     service_name: &str,
 ) -> Option<CallbackResult> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
 
     let mut buf = [0_u8; 4096];
     let n = match stream.read(&mut buf) {
@@ -166,7 +184,19 @@ fn handle_http_request(
         return None;
     }
 
-    let params = parse_query(query);
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    if params.get("state").map(String::as_str) != Some(expected_state) {
+        write_html(
+            writer,
+            "400 Bad Request",
+            "State mismatch",
+            "The OAuth state check failed. Please restart sign-in from SuperBrainz.",
+        );
+        return None;
+    }
+
     if let Some(error) = params.get("error") {
         let description = params
             .get("error_description")
@@ -179,18 +209,6 @@ fn handle_http_request(
             &format!("{service_name} authorization was not completed. You can close this tab."),
         );
         return Some(CallbackResult::Denied(description));
-    }
-
-    if params.get("state").map(String::as_str) != Some(expected_state) {
-        write_html(
-            writer,
-            "400 Bad Request",
-            "State mismatch",
-            "The OAuth state check failed. Please restart sign-in from SuperBrainz.",
-        );
-        return Some(CallbackResult::Failed(
-            "OAuth state mismatch — please try connecting again.".to_owned(),
-        ));
     }
 
     match params.get("code").filter(|code| !code.is_empty()) {
@@ -215,21 +233,6 @@ fn handle_http_request(
             ))
         }
     }
-}
-
-fn parse_query(query: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (url_decode(k), url_decode(v)),
-            None => (url_decode(pair), String::new()),
-        };
-        map.insert(k, v);
-    }
-    map
 }
 
 fn write_html(stream: &mut impl Write, status: &str, heading: &str, message: &str) {
@@ -280,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_rejects_mismatched_state() {
+    fn loopback_ignores_mismatched_state_and_unverified_errors() {
         let mut resp = Vec::new();
         let result = handle_http_request(
             "GET /callback/critiquebrainz?code=abc&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -290,7 +293,29 @@ mod tests {
             "CritiqueBrainz",
         );
         assert!(String::from_utf8_lossy(&resp).contains("400 Bad Request"));
-        assert!(matches!(result, Some(CallbackResult::Failed(_))));
+        assert_eq!(result, None);
+
+        let mut spoofed_err_resp = Vec::new();
+        let spoofed = handle_http_request(
+            "GET /callback/critiquebrainz?error=access_denied&error_description=spoofed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &mut spoofed_err_resp,
+            "/callback/critiquebrainz",
+            "expected-state",
+            "CritiqueBrainz",
+        );
+        assert!(String::from_utf8_lossy(&spoofed_err_resp).contains("400 Bad Request"));
+        assert_eq!(spoofed, None);
+
+        let mut verified_err_resp = Vec::new();
+        let denied = handle_http_request(
+            "GET /callback/critiquebrainz?error=access_denied&error_description=User%20denied&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &mut verified_err_resp,
+            "/callback/critiquebrainz",
+            "expected-state",
+            "CritiqueBrainz",
+        );
+        assert!(String::from_utf8_lossy(&verified_err_resp).contains("200 OK"));
+        assert_eq!(denied, Some(CallbackResult::Denied("User denied".to_owned())));
     }
 
     #[tokio::test]
@@ -302,5 +327,23 @@ mod tests {
         listener.cancel();
         let result = rx.await.unwrap();
         assert_eq!(result, CallbackResult::Cancelled);
+    }
+
+    #[test]
+    fn loopback_rebinds_same_port_immediately_after_cancel_and_wait() {
+        let first =
+            start_listener(0, "/callback/musicbrainz", "state-1".to_owned(), "MusicBrainz")
+                .unwrap();
+        let port = first.port();
+        first.cancel_and_wait();
+
+        let second = start_listener(
+            port,
+            "/callback/critiquebrainz",
+            "state-2".to_owned(),
+            "CritiqueBrainz",
+        )
+        .expect("port should be free immediately after cancel_and_wait");
+        second.cancel_and_wait();
     }
 }

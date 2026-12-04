@@ -40,7 +40,7 @@ pub fn sidebar() -> impl IntoElement {
                     "▥",
                     "Charts",
                     |in_new_tab| nav::open_route(Route::Charts, in_new_tab),
-                    || nav::active_root_is(&Route::Charts),
+                    || nav::active_route_is(&Route::Charts),
                 )),
         )
 }

@@ -2,8 +2,10 @@
 
 pub mod accounts;
 pub mod discography;
+pub mod markdown_editor;
 pub mod motion;
 pub mod player_dock;
+pub mod rating;
 pub mod search_bar;
 pub mod select;
 pub mod sidebar;
@@ -11,67 +13,14 @@ pub mod tabs;
 
 pub use select::{filter_searchable_select, filter_select, search_target};
 
-use nsh_base::{ButtonElement, ContextMenuElement, LinkElement, button, context_menu, link, menu_item, tab, tabs, theme};
-use nsh_core::{element::ScrollEvent, prelude::*};
+use nsh_base::{ButtonElement, Input, LinkElement, PopoverElement, button, input, link, popover, tab, tabs, theme};
+use nsh_core::{
+    element::desktop::{MenuItem, popup_menu_at},
+    prelude::*,
+};
 
-/// Lookahead margin (in points) beyond the visible scroll viewport before
-/// triggering lazy cover art loads.
-pub const COVER_PREFETCH_MARGIN: f32 = 160.0;
-
-/// Tracks the visible vertical range of an ancestor `scroll()` container so
-/// descendants can defer mounting remote cover images until they approach the viewport.
-#[derive(Clone, Copy)]
-pub struct ScrollViewport {
-    scroll_y: Signal<f32>,
-    viewport_h: Signal<f32>,
-    offset_y: Memo<Option<f32>>,
-}
-
-impl ScrollViewport {
-    pub fn new() -> Self {
-        Self {
-            scroll_y: signal(0.0_f32),
-            viewport_h: signal(0.0_f32),
-            offset_y: computed(|| Some(0.0_f32)),
-        }
-    }
-
-    pub fn set_viewport_height(&self, height: f32) {
-        if height > 0.0 {
-            self.viewport_h.set(height);
-        }
-    }
-
-    pub fn set_scroll_y(&self, y: f32) {
-        self.scroll_y.set(y.max(0.0));
-    }
-
-    /// Returns a child viewport shifted by a container's `origin.y` inside its parent.
-    pub fn child_at(&self, child_origin_y: Signal<Option<f32>>) -> Self {
-        let parent_offset = self.offset_y;
-        Self {
-            scroll_y: self.scroll_y,
-            viewport_h: self.viewport_h,
-            offset_y: computed(move || Some(parent_offset.get()? + child_origin_y.get()?)),
-        }
-    }
-
-    /// Returns whether a child spanning `(origin_y, height)` inside this container
-    /// intersects the visible scroll viewport (expanded by `margin`).
-    pub fn is_visible(&self, bounds: Option<(f32, f32)>, margin: f32) -> bool {
-        let vh = self.viewport_h.get();
-        if vh <= 0.0 {
-            return false;
-        }
-        let (Some(base_y), Some((origin_y, height))) = (self.offset_y.get(), bounds) else {
-            return false;
-        };
-        let abs_top = base_y + origin_y;
-        let abs_bottom = abs_top + height;
-        let sy = self.scroll_y.get();
-        abs_bottom >= sy - margin && abs_top <= sy + vh + margin
-    }
-}
+pub const BODY_TEXT_SIZE: f32 = 14.0;
+pub const BODY_LINE_HEIGHT: f32 = 20.0;
 
 pub fn heading(value: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(value)
@@ -79,14 +28,22 @@ pub fn heading(value: impl IntoReactive<SharedString>) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-pub fn body(value: impl IntoReactive<SharedString>) -> impl IntoElement {
+pub fn body(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .text_sm()
         .text_color(move || theme().muted_foreground)
 }
 
-pub fn error_text(value: impl IntoReactive<SharedString>) -> impl IntoElement {
+pub fn body_text(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
+        .text_size(px(BODY_TEXT_SIZE))
+        .line_height(px(BODY_LINE_HEIGHT))
+        .text_color(move || theme().foreground)
+}
+
+pub fn error_text(value: impl IntoReactive<SharedString>) -> Text {
+    text(value)
+        .select_text()
         .text_sm()
         .text_color(move || theme().destructive)
 }
@@ -101,45 +58,17 @@ pub fn pluralize(count: usize, singular: &str, plural: &str) -> SharedString {
 
 /// Centered scrollable page container with consistent horizontal padding and safe-area bottom inset.
 pub fn page_scroll(max_width: f32, content: impl IntoElement) -> impl IntoElement {
-    page_scroll_with_viewport(max_width, move |_| content)
-}
-
-/// Like [`page_scroll`], exposing a [`ScrollViewport`] anchored at the top of the padded content area.
-pub fn page_scroll_with_viewport<E: IntoElement>(
-    max_width: f32,
-    content: impl FnOnce(ScrollViewport) -> E,
-) -> impl IntoElement {
-    let vp = ScrollViewport::new();
-    let content_top = signal(None::<f32>);
-    let content_vp = vp.child_at(content_top);
-    scroll()
-        .flex_1()
-        .label("Page content")
-        .on_layout(move |bounds: &Bounds<Points>| {
-            vp.set_viewport_height(bounds.size.height.0);
-        })
-        .on_scroll(move |event: &ScrollEvent| {
-            vp.set_scroll_y(event.offset.y.0);
-            vp.set_viewport_height(event.size.height.0);
-        })
-        .child(
-            view().flex_row().justify_center().child(
-                view()
-                    .max_w(px(max_width))
-                    .w_full()
-                    .px_8()
-                    .py_10()
-                    .pb_safe_area_plus(px(24.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .on_layout(move |bounds: &Bounds<Points>| {
-                                content_top.set(Some(bounds.origin.y.0));
-                            })
-                            .child(content(content_vp)),
-                    ),
-            ),
-        )
+    scroll().flex_1().label("Page content").child(
+        view().flex_row().justify_center().child(
+            view()
+                .max_w(px(max_width))
+                .w_full()
+                .px_8()
+                .py_10()
+                .pb_safe_area_plus(px(24.0))
+                .child(content),
+        ),
+    )
 }
 
 /// Inline disclosure toggle with chevron, label, and accessible expand/collapse name.
@@ -151,6 +80,7 @@ pub fn disclosure_button(
 ) -> ButtonElement {
     button()
         .on_press(move || open.update(|v| *v = !*v))
+        .expanded(move || Some(open.get()))
         .accessibility_label(move || {
             Some(SharedString::from(if open.get() {
                 hide_a11y
@@ -164,7 +94,7 @@ pub fn disclosure_button(
         .py_1()
         .rounded_md()
         .hover(|style| style.bg(move || theme().accent))
-        .active(|style| style.opacity(0.8))
+        .active(|style| style.opacity(motion::PRESS_OPACITY))
         .transition_colors()
         .duration(motion::FAST_MS)
         .focus_visible(focus_ring)
@@ -184,31 +114,10 @@ pub fn focus_ring(
     style.outline(px(2.0)).outline_color(move || theme().ring)
 }
 
-pub fn styled_context_menu(trigger: impl IntoElement) -> ContextMenuElement {
-    context_menu()
-        .popup_style(|style| {
-            style
-                .p_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().popover)
-                .shadow_md()
-        })
-        .trigger(trigger)
-}
-
-pub fn menu_action(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
-    menu_item()
-        .on_select(on_select)
-        .px_3()
-        .py_1p5()
-        .rounded_md()
-        .hover(|style| style.bg(move || theme().accent))
-        .child(text(label).text_xs())
-}
-
-pub fn action(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+pub fn primary_button(
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
     button()
         .on_press(on_press)
         .h_9()
@@ -217,7 +126,8 @@ pub fn action(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoEl
         .justify_center()
         .rounded(move || theme().radius)
         .bg(move || theme().primary)
-        .active(|style| style.opacity(0.82).scale(0.98))
+        .active(|style| style.opacity(motion::PRESS_SUBTLE_OPACITY).scale(0.98))
+        .disabled_style(|style| style.opacity(0.5))
         .transition_colors()
         .transition_transform()
         .duration(motion::FAST_MS)
@@ -257,30 +167,22 @@ pub fn badge(label: impl IntoReactive<SharedString>) -> impl IntoElement {
 }
 
 pub fn cover(url: String, title: String, size: f32) -> impl IntoElement {
-    lazy_cover(url, title, size, || true)
+    let url = SharedString::from(url);
+    let title = SharedString::from(title);
+    reactive_cover(move || url.clone(), move || title.clone(), size)
 }
 
-/// Renders a cover placeholder and defers mounting the remote `image(url)` until
-/// `load()` first returns `true`. Once triggered, the image stays mounted so
-/// scrolling back does not flicker or re-fetch.
-pub fn lazy_cover(
-    url: String,
-    title: String,
+/// Cover art cell for virtualized lists where `url` and `title` change as rows recycle.
+pub fn reactive_cover(
+    url: impl Fn() -> SharedString + Clone + 'static,
+    title: impl Fn() -> SharedString + Clone + 'static,
     size: f32,
-    load: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
-    let loaded = signal(false);
-    let should_load = signal(false);
-    if !url.is_empty() {
-        effect(move || {
-            if should_load.get_untracked() {
-                return;
-            }
-            if load() {
-                should_load.set(true);
-            }
-        });
-    }
+    let loaded_url = signal(None::<SharedString>);
+    let url_for_src = url.clone();
+    let url_for_load = url.clone();
+    let url_for_placeholder = url;
+
     view()
         .size(px(size))
         .relative()
@@ -292,34 +194,129 @@ pub fn lazy_cover(
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().muted)
-        .child((!url.is_empty()).then(|| {
-            when(move || should_load.get(), move || {
-                image(url.clone())
-                    .size(px(size))
-                    .object_fit(ResizeMode::Cover)
-                    .label(format!("Cover art for {title}"))
-                    .fade_duration(motion::FAST_MS)
-                    .on_load(
-                        move |_: &nsh_core::element::Size<nsh_core::element::DevicePixels>| {
-                            loaded.set(true)
-                        },
+        .child(
+            image(move || nsh_core::element::ImageSrc::from(url_for_src()))
+                .size(px(size))
+                .object_fit(ResizeMode::Cover)
+                .label(move || format!("Cover art for {}", title()))
+                .fade_duration(motion::FAST_MS)
+                .on_load(
+                    move |_: &nsh_core::element::Size<nsh_core::element::DevicePixels>| {
+                        let current = url_for_load();
+                        loaded_url.set((!current.is_empty()).then_some(current));
+                    },
+                )
+                .on_error(move |_: &str| loaded_url.set(None)),
+        )
+        .child(when(
+            move || {
+                let current = url_for_placeholder();
+                current.is_empty() || loaded_url.with(|loaded| loaded.as_ref() != Some(&current))
+            },
+            || {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text("?")
+                            .text_2xl()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
                     )
-                    .on_error(move |_: &str| loaded.set(false))
-            })
-        }))
-        .child(when(move || !loaded.get(), || {
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    text("?")
-                        .text_2xl()
-                        .font_weight(FontWeight::MEDIUM)
+            },
+        ))
+}
+
+/// Shared footer for infinite-scroll lists: quiet loading status and recoverable retry on error.
+pub fn infinite_load_footer(
+    loading_more: Signal<bool>,
+    error: Signal<Option<String>>,
+    loading_label: &'static str,
+    retry_a11y: &'static str,
+    on_retry: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .child(when(
+            move || loading_more.get(),
+            move || {
+                view().flex_row().justify_center().py_3().child(
+                    text(loading_label)
+                        .text_xs()
                         .text_color(move || theme().muted_foreground),
                 )
-        }))
+            },
+        ))
+        .child(when(
+            move || error.with(Option::is_some),
+            move || {
+                let on_retry = on_retry.clone();
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_2()
+                    .child(error_text(move || error.get().unwrap_or_default()))
+                    .child(ghost_button("Retry", on_retry).accessibility_label(retry_a11y))
+            },
+        ))
+}
+
+/// Compact horizontal error row with recoverable `Retry` action for partial page sections.
+pub fn inline_error(
+    message: impl IntoReactive<SharedString>,
+    retry_a11y: &'static str,
+    on_retry: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(error_text(message))
+        .child(ghost_button("Retry", on_retry).accessibility_label(retry_a11y))
+}
+
+/// Full-page error card with `Retry` and an optional `← Go back` action when the tab has history.
+pub fn page_error(
+    tab_id: SharedString,
+    message: impl IntoReactive<SharedString>,
+    retry_a11y: &'static str,
+    on_retry: impl Fn() + 'static,
+) -> impl IntoElement {
+    let can_back_tab = tab_id.clone();
+    let go_back_tab = tab_id;
+    surface()
+        .p_5()
+        .gap_3()
+        .child(error_text(message))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    outline_button("Retry", on_retry)
+                        .h_8()
+                        .px_3()
+                        .accessibility_label(retry_a11y),
+                )
+                .child(when(
+                    move || crate::nav::can_go_back_in(&can_back_tab),
+                    move || {
+                        let tab = go_back_tab.clone();
+                        ghost_button("← Go back", move || crate::nav::go_back_in(&tab))
+                            .h_8()
+                            .px_3()
+                            .accessibility_label("Go back to previous page")
+                    },
+                )),
+        )
 }
 
 /// Wires a styled `View` as a button that opens in the active tab on click, or
@@ -327,31 +324,37 @@ pub fn lazy_cover(
 /// middle-click, or right-click → *Open in New Tab*.
 pub fn new_tab_trigger(
     trigger: View,
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString>,
     on_open: impl Fn(bool) + Clone + 'static,
 ) -> impl IntoElement {
     let middle_open = on_open.clone();
     let menu_open = on_open.clone();
-    styled_context_menu(
-        trigger
-            .role(AccessibilityRole::Button)
-            .focusable(true)
-            .label(label.into())
-            .on_press(move |event: &PressEvent| {
-                let primary = if apple_keys() {
-                    event.modifiers.cmd
-                } else {
-                    event.modifiers.ctrl
-                };
-                on_open(primary);
-            })
-            .on_mouse_up(move |event: &MouseEvent| {
-                if event.button == Some(MouseButton::Middle) {
-                    middle_open(true);
-                }
-            }),
-    )
-    .child(menu_action("Open in New Tab", move || menu_open(true)))
+    let menu_items = vec![MenuItem::new("Open in New Tab").on_select(move || menu_open(true))];
+    trigger
+        .role(AccessibilityRole::Button)
+        .focusable(true)
+        .focus_visible(focus_ring)
+        .label(label)
+        .on_press(move |event: &PressEvent| {
+            let primary = if apple_keys() {
+                event.modifiers.cmd
+            } else {
+                event.modifiers.ctrl
+            };
+            on_open(primary);
+        })
+        .on_mouse_up(move |event: &MouseEvent| {
+            if event.button == Some(MouseButton::Middle) {
+                middle_open(true);
+            }
+        })
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            let items = menu_items.clone();
+            let pos = event.page_position;
+            spawn(async move {
+                let _ = popup_menu_at(items, pos).await;
+            });
+        })
 }
 
 /// A navigable item that opens `route` in the active tab on click, or in a
@@ -359,7 +362,7 @@ pub fn new_tab_trigger(
 /// middle-click, or right-click → *Open in New Tab*.
 pub fn route_link(
     route: crate::nav::Route,
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString>,
     content: impl IntoElement,
 ) -> impl IntoElement {
     new_tab_trigger(
@@ -408,7 +411,7 @@ pub fn segmented_tabs<T: Copy + PartialEq + 'static>(
                 .py_1()
                 .rounded_sm()
                 .hover(|style| style.bg(move || theme().accent.opacity(0.5)))
-                .active(|style| style.opacity(0.8))
+                .active(|style| style.opacity(motion::PRESS_OPACITY))
                 .transition()
                 .duration(motion::FAST_MS)
                 .focus_visible(focus_ring)
@@ -430,37 +433,35 @@ pub fn segmented_tabs<T: Copy + PartialEq + 'static>(
         }))
 }
 
-/// Bordered secondary action button with hover, press, focus-visible, and disabled states.
-pub fn secondary_button(
-    label: impl IntoReactive<SharedString>,
+/// Compact square toolbar icon button matching top-bar control height.
+pub fn toolbar_icon_button(
+    glyph: &'static str,
+    a11y_label: &'static str,
+    disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
     button()
+        .disabled(disabled)
         .on_press(on_press)
+        .accessibility_label(a11y_label)
         .h_9()
-        .px_4()
+        .w_9()
+        .flex_shrink_0()
         .items_center()
         .justify_center()
         .rounded(move || theme().radius)
         .border_1()
         .border_color(move || theme().border)
-        .bg(move || theme().card)
+        .bg(move || theme().background)
         .hover(|style| style.bg(move || theme().accent))
-        .active(|style| {
-            if !reduce_motion() {
-                style.opacity(0.82).scale(0.98)
-            } else {
-                style.opacity(0.82)
-            }
-        })
-        .disabled_style(|style| style.opacity(0.5))
+        .active(|style| style.opacity(motion::PRESS_SUBTLE_OPACITY))
+        .disabled_style(|style| style.opacity(motion::DISABLED_ICON_OPACITY))
         .transition()
         .duration(motion::FAST_MS)
         .focus_visible(focus_ring)
         .child(
-            text(label)
+            text(glyph)
                 .text_sm()
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
         )
 }
@@ -472,11 +473,13 @@ pub fn ghost_button(
 ) -> ButtonElement {
     button()
         .on_press(on_press)
+        .items_center()
+        .justify_center()
         .px_2()
         .py_1()
         .rounded_md()
         .hover(|style| style.bg(move || theme().accent))
-        .active(|style| style.bg(move || theme().accent).opacity(0.8))
+        .active(|style| style.bg(move || theme().accent).opacity(motion::PRESS_OPACITY))
         .disabled_style(|style| style.opacity(0.5))
         .transition()
         .duration(motion::FAST_MS)
@@ -489,6 +492,121 @@ pub fn ghost_button(
         )
 }
 
+/// Bordered secondary action button with hover wash and focus ring.
+pub fn outline_button(
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    button()
+        .on_press(on_press)
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.opacity(motion::PRESS_SUBTLE_OPACITY))
+        .disabled_style(|style| style.opacity(0.5))
+        .transition()
+        .duration(motion::FAST_MS)
+        .focus_visible(focus_ring)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+}
+
+/// Low-emphasis destructive action button with hover wash and focus ring.
+pub fn destructive_button(
+    label: impl IntoReactive<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    button()
+        .on_press(on_press)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.opacity(motion::PRESS_OPACITY))
+        .disabled_style(|style| style.opacity(0.5))
+        .transition_colors()
+        .duration(motion::FAST_MS)
+        .focus_visible(focus_ring)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().destructive),
+        )
+}
+
+/// Anchored popover with shared surface styling and reduced-motion-aware entrance/exit.
+pub fn styled_popover() -> PopoverElement {
+    popover()
+        .offset(px(6.0))
+        .popup_style(|style| {
+            let styled = style
+                .rounded_lg()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_md();
+            if reduce_motion() {
+                styled
+            } else {
+                styled.transition().duration(motion::FAST_MS)
+            }
+        })
+        .popup_starting_style(|style| {
+            if reduce_motion() {
+                style
+            } else {
+                style.opacity(0.0).scale(0.97).translate_y(px(-4.0))
+            }
+        })
+        .popup_ending_style(|style| {
+            if reduce_motion() {
+                style
+            } else {
+                style.opacity(0.0).scale(0.97).translate_y(px(-4.0))
+            }
+        })
+}
+
+/// Controlled text input styled with theme foreground, placeholder, caret, and focus ring tokens.
+pub fn text_input(value: Signal<String>, placeholder: &'static str) -> Input {
+    input()
+        .value(move || value.get())
+        .on_change(move |text: &str| value.set(text.to_owned()))
+        .placeholder(placeholder)
+        .placeholder_color(|| color(theme().muted_foreground))
+        .caret_color(|| color(theme().primary))
+        .text_color(move || theme().foreground)
+        .focus(|style| style.border_color(move || theme().ring))
+}
+
+/// Shows a native destructive confirmation dialog. Returns `true` when confirmed.
+pub async fn confirm_dialog(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    cancel_label: impl Into<SharedString>,
+    confirm_label: impl Into<SharedString>,
+) -> bool {
+    matches!(
+        nsh_base::alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", cancel_label)
+            .destructive("confirm", confirm_label)
+            .show()
+            .await,
+        Ok(res) if res.action.as_deref() == Some("confirm")
+    )
+}
+
 /// Underlined external resource link backed by `nsh_base::link`.
 pub fn external_link<M>(
     label: impl IntoReactive<SharedString>,
@@ -499,7 +617,7 @@ pub fn external_link<M>(
         .group()
         .rounded_sm()
         .hover(|style| style.opacity(0.85))
-        .active(|style| style.opacity(0.65))
+        .active(|style| style.opacity(motion::REFRESH_DIM_OPACITY))
         .transition()
         .duration(motion::FAST_MS)
         .focus_visible(focus_ring)

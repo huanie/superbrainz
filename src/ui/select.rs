@@ -49,6 +49,7 @@ fn filter_select_inner(
         .collect();
     let control = styled_select()
         .items(items)
+        .cleanable(true)
         .value(move || {
             value.with(|selected| (!selected.is_empty()).then(|| SharedString::from(selected.clone())))
         })
@@ -72,14 +73,14 @@ fn filter_select_inner(
                     .truncate()
                     .text_sm()
                     .text_color(move || {
-                        if searchable && value.with(String::is_empty) {
+                        if value.with(String::is_empty) {
                             theme().muted_foreground
                         } else {
                             theme().foreground
                         }
                     }),
                 )
-                .child(text("⌄").text_color(move || theme().muted_foreground)),
+                .child(text("▾").text_color(move || theme().muted_foreground)),
         )
         .when(searchable, |control| {
             control
@@ -133,7 +134,7 @@ pub fn search_target(target: Signal<Target>) -> impl IntoElement {
                 .min_w(px(140.0))
                 .gap_3()
                 .child(text(label).text_sm().text_color(move || theme().foreground))
-                .child(text("⌄").text_color(move || theme().muted_foreground)),
+                .child(text("▾").text_color(move || theme().muted_foreground)),
         )
 }
 

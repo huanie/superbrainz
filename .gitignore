@@ -1,3 +1,4 @@
 .env
 .nsh/
+rust_out
 target/

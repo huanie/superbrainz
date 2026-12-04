@@ -7,9 +7,6 @@ use super::types::SearchRequest;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Index {
     Artist,
-    // Release-group search is the active product path; retain release mappings for the compiler.
-    #[allow(dead_code)]
-    Release,
     Recording,
     ReleaseGroup,
 }
@@ -19,14 +16,12 @@ impl Index {
         use Index::*;
         match (self, filter) {
             (_, "artist") => Some("artist"),
-            (Release | Recording, "release") => Some("release"),
+            (Recording, "release") => Some("release"),
             (ReleaseGroup, "release") => Some("releasegroup"),
             (Recording, "recording") => Some("recording"),
-            (Release | Recording | ReleaseGroup, "type") => Some("primarytype"),
-            (Release | Recording | ReleaseGroup, "status") => Some("status"),
-            (Artist | Release | Recording, "country") => Some("country"),
-            (Release, "label") => Some("label"),
-            (Release, "barcode") => Some("barcode"),
+            (Recording | ReleaseGroup, "type") => Some("primarytype"),
+            (Recording | ReleaseGroup, "status") => Some("status"),
+            (Artist | Recording, "country") => Some("country"),
             (Recording, "isrc") => Some("isrc"),
             (_, "tag") => Some("tag"),
             _ => None,
@@ -36,15 +31,31 @@ impl Index {
     fn date_field(self) -> Option<&'static str> {
         match self {
             Index::Artist => None,
-            Index::Release | Index::Recording => Some("date"),
+            Index::Recording => Some("date"),
             Index::ReleaseGroup => Some("firstreleasedate"),
         }
     }
 }
 
-/// Compiles `req` for one index. Returns `Err` with a human-readable reason
-/// when the request would produce an invalid or empty query.
-pub fn compile(index: Index, req: &SearchRequest) -> Result<String, String> {
+/// Reason a search request could not compile for an index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileError {
+    Empty,
+    InvalidDate(String),
+}
+
+impl CompileError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Empty => "search query is empty".to_owned(),
+            Self::InvalidDate(msg) => msg,
+        }
+    }
+}
+
+/// Compiles `req` for one index. Returns `Err` when the request would produce
+/// an invalid or empty query for that index.
+pub fn compile(index: Index, req: &SearchRequest) -> Result<String, CompileError> {
     let mut query = String::new();
 
     if let Some(q) = req
@@ -53,34 +64,32 @@ pub fn compile(index: Index, req: &SearchRequest) -> Result<String, String> {
         .map(str::trim)
         .filter(|q| !q.is_empty())
     {
-        push_term(&mut query, |out| escape_into(out, q));
+        push_term(&mut query, |out| escape_free_text_into(out, q));
     }
 
     if let Some(f) = &req.filters {
         // Dates reach Lucene as bare range syntax, so they must be validated
         // rather than escaped.
         if let Some(d) = &f.date {
-            for v in [&d.exact, &d.from, &d.to].into_iter().flatten() {
+            for v in [&d.from, &d.to].into_iter().flatten() {
                 if v.is_empty() {
                     continue;
                 }
                 if !valid_date(v) {
-                    return Err(format!(
+                    return Err(CompileError::InvalidDate(format!(
                         "invalid date filter {v:?}; expected YYYY, YYYY-MM or YYYY-MM-DD"
-                    ));
+                    )));
                 }
             }
         }
 
-        let simple: [(&str, Option<&String>); 10] = [
+        let simple: [(&str, Option<&String>); 8] = [
             ("artist", f.artist.as_ref()),
             ("release", f.release.as_ref()),
             ("recording", f.recording.as_ref()),
             ("type", f.r#type.as_ref()),
             ("status", f.status.as_ref()),
             ("country", f.country.as_ref()),
-            ("label", f.label.as_ref()),
-            ("barcode", f.barcode.as_ref()),
             ("isrc", f.isrc.as_ref()),
             ("tag", f.tag.as_ref()),
         ];
@@ -102,16 +111,10 @@ pub fn compile(index: Index, req: &SearchRequest) -> Result<String, String> {
         if let Some(d) = &f.date
             && let Some(field) = index.date_field()
         {
-            let exact = d.exact.as_deref().filter(|v| !v.is_empty());
             let from = d.from.as_deref().filter(|v| !v.is_empty());
             let to = d.to.as_deref().filter(|v| !v.is_empty());
-            match (exact, from, to) {
-                (Some(exact), _, _) => push_term(&mut query, |out| {
-                    out.push_str(field);
-                    out.push(':');
-                    out.push_str(exact);
-                }),
-                (None, Some(from), Some(to)) => push_term(&mut query, |out| {
+            match (from, to) {
+                (Some(from), Some(to)) => push_term(&mut query, |out| {
                     out.push_str(field);
                     out.push_str(":[");
                     out.push_str(from);
@@ -119,25 +122,25 @@ pub fn compile(index: Index, req: &SearchRequest) -> Result<String, String> {
                     out.push_str(to);
                     out.push(']');
                 }),
-                (None, Some(from), None) => push_term(&mut query, |out| {
+                (Some(from), None) => push_term(&mut query, |out| {
                     out.push_str(field);
                     out.push_str(":[");
                     out.push_str(from);
                     out.push_str(" TO *]");
                 }),
-                (None, None, Some(to)) => push_term(&mut query, |out| {
+                (None, Some(to)) => push_term(&mut query, |out| {
                     out.push_str(field);
                     out.push_str(":[* TO ");
                     out.push_str(to);
                     out.push(']');
                 }),
-                (None, None, None) => {}
+                (None, None) => {}
             }
         }
     }
 
     if query.is_empty() {
-        return Err("search query is empty".to_string());
+        return Err(CompileError::Empty);
     }
     Ok(query)
 }
@@ -147,6 +150,27 @@ fn push_term(out: &mut String, write: impl FnOnce(&mut String)) {
         out.push_str(" AND ");
     }
     write(out);
+}
+
+fn escape_free_text_into(out: &mut String, s: &str) {
+    let mut rest = s;
+    while !rest.is_empty() {
+        let ws_len = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..word_len];
+        match word {
+            "AND" => out.push_str("and"),
+            "OR" => out.push_str("or"),
+            "NOT" => out.push_str("not"),
+            _ => escape_into(out, word),
+        }
+        rest = &rest[word_len..];
+    }
 }
 
 fn escape_into(out: &mut String, s: &str) {
@@ -205,10 +229,9 @@ mod tests {
         }
     }
 
-    fn date(exact: Option<&str>, from: Option<&str>, to: Option<&str>) -> Filters {
+    fn date(from: Option<&str>, to: Option<&str>) -> Filters {
         Filters {
             date: Some(DateFilter {
-                exact: exact.map(String::from),
                 from: from.map(String::from),
                 to: to.map(String::from),
             }),
@@ -217,35 +240,19 @@ mod tests {
     }
 
     #[test]
-    fn date_exact() {
-        assert_eq!(
-            compile(Index::Release, &req(None, date(Some("2001"), None, None))).unwrap(),
-            "date:2001"
-        );
-    }
-
-    #[test]
     fn date_ranges() {
         assert_eq!(
-            compile(
-                Index::Release,
-                &req(None, date(None, Some("1995-01-01"), None))
-            )
-            .unwrap(),
+            compile(Index::Recording, &req(None, date(Some("1995-01-01"), None))).unwrap(),
             "date:[1995-01-01 TO *]"
         );
         assert_eq!(
-            compile(
-                Index::Release,
-                &req(None, date(None, None, Some("2005-12-31")))
-            )
-            .unwrap(),
+            compile(Index::Recording, &req(None, date(None, Some("2005-12-31")))).unwrap(),
             "date:[* TO 2005-12-31]"
         );
         assert_eq!(
             compile(
-                Index::Release,
-                &req(None, date(None, Some("1995-01-01"), Some("2005-12-31")))
+                Index::Recording,
+                &req(None, date(Some("1995-01-01"), Some("2005-12-31")))
             )
             .unwrap(),
             "date:[1995-01-01 TO 2005-12-31]"
@@ -257,32 +264,32 @@ mod tests {
         assert_eq!(
             compile(
                 Index::ReleaseGroup,
-                &req(None, date(Some("2001"), None, None))
+                &req(None, date(Some("2001"), Some("2001")))
             )
             .unwrap(),
-            "firstreleasedate:2001"
+            "firstreleasedate:[2001 TO 2001]"
         );
         assert_eq!(
-            compile(Index::Recording, &req(None, date(Some("2001"), None, None))).unwrap(),
-            "date:2001"
+            compile(Index::Recording, &req(None, date(Some("2001"), Some("2001")))).unwrap(),
+            "date:[2001 TO 2001]"
         );
-        assert!(compile(Index::Artist, &req(None, date(Some("2001"), None, None))).is_err());
+        assert_eq!(
+            compile(Index::Artist, &req(None, date(Some("2001"), None))),
+            Err(CompileError::Empty)
+        );
     }
 
     #[test]
     fn invalid_date_rejected() {
-        let err = compile(
-            Index::Release,
-            &req(None, date(Some("2001/01"), None, None)),
-        );
-        assert!(err.unwrap_err().contains("invalid date filter"));
+        let err = compile(Index::Recording, &req(None, date(Some("2001/01"), None))).unwrap_err();
+        assert!(matches!(err, CompileError::InvalidDate(msg) if msg.contains("invalid date filter")));
     }
 
     #[test]
     fn free_text_is_escaped_unquoted() {
         assert_eq!(
             compile(
-                Index::Release,
+                Index::Recording,
                 &req(Some("a+b:c (live)"), Filters::default())
             )
             .unwrap(),
@@ -297,27 +304,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            compile(Index::Release, &req(None, f)).unwrap(),
+            compile(Index::Recording, &req(None, f)).unwrap(),
             "artist:\"foo\\\"bar\""
         );
     }
 
     #[test]
     fn field_mapping_per_index() {
-        let f = Filters {
-            label: Some("Virgin".into()),
-            barcode: Some("07243495641".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            compile(Index::Release, &req(Some("discovery"), f.clone())).unwrap(),
-            "discovery AND label:\"Virgin\" AND barcode:\"07243495641\""
-        );
-        assert_eq!(
-            compile(Index::Recording, &req(Some("discovery"), f)).unwrap(),
-            "discovery"
-        );
-
         let f = Filters {
             isrc: Some("GBDUW0300001".into()),
             ..Default::default()
@@ -327,7 +320,7 @@ mod tests {
             "song AND isrc:\"GBDUW0300001\""
         );
         assert_eq!(
-            compile(Index::Release, &req(Some("song"), f)).unwrap(),
+            compile(Index::ReleaseGroup, &req(Some("song"), f)).unwrap(),
             "song"
         );
 
@@ -359,10 +352,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            compile(Index::Release, &req(None, f.clone())).unwrap(),
-            "release:\"Discovery\""
-        );
-        assert_eq!(
             compile(Index::ReleaseGroup, &req(None, f.clone())).unwrap(),
             "releasegroup:\"Discovery\""
         );
@@ -383,17 +372,12 @@ mod tests {
             compile(Index::Recording, &req(None, f.clone())).unwrap(),
             "recording:\"One More Time\""
         );
-        assert!(compile(Index::Release, &req(None, f)).is_err());
+        assert!(compile(Index::ReleaseGroup, &req(None, f)).is_err());
     }
 
     #[test]
     fn tag_applies_to_every_index() {
-        for index in [
-            Index::Artist,
-            Index::Release,
-            Index::Recording,
-            Index::ReleaseGroup,
-        ] {
+        for index in [Index::Artist, Index::Recording, Index::ReleaseGroup] {
             let f = Filters {
                 tag: Some("electronic".into()),
                 ..Default::default()
@@ -410,8 +394,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            compile(Index::Release, &req(Some("rammstein"), f)).unwrap(),
+            compile(Index::Recording, &req(Some("rammstein"), f)).unwrap(),
             "rammstein AND status:\"official\" AND country:\"DE\""
+        );
+    }
+
+    #[test]
+    fn free_text_lowercases_lucene_operator_words() {
+        assert_eq!(
+            compile(
+                Index::Artist,
+                &req(Some("AND OR NOT"), Filters::default())
+            )
+            .unwrap(),
+            "and or not"
+        );
+        assert_eq!(
+            compile(
+                Index::ReleaseGroup,
+                &req(Some("ANDROID NOT FOR OR NOTHING AND"), Filters::default())
+            )
+            .unwrap(),
+            "ANDROID not FOR or NOTHING and"
         );
     }
 

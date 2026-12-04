@@ -15,7 +15,6 @@ pub enum Target {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct DateFilter {
-    pub exact: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
 }
@@ -30,9 +29,7 @@ pub struct Filters {
     pub status: Option<String>,
     pub country: Option<String>,
     pub date: Option<DateFilter>,
-    pub label: Option<String>,
     pub isrc: Option<String>,
-    pub barcode: Option<String>,
     pub tag: Option<String>,
 }
 
@@ -45,9 +42,7 @@ impl Filters {
             && self.status.is_none()
             && self.country.is_none()
             && self.date.is_none()
-            && self.label.is_none()
             && self.isrc.is_none()
-            && self.barcode.is_none()
             && self.tag.is_none()
     }
 }
@@ -71,8 +66,6 @@ pub struct RelatedArtist {
 pub struct ArtistMember {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
     pub begin: Option<String>,
     pub end: Option<String>,
 }
@@ -110,11 +103,9 @@ pub struct Discography {
 pub struct ArtistResponse {
     pub id: String,
     pub name: String,
-    pub sort_name: String,
     #[serde(default)]
     pub aliases: Vec<String>,
     pub disambiguation: Option<String>,
-    pub artist_type: Option<String>,
     pub country: Option<String>,
     pub area: Option<String>,
     pub life_span: Option<LifeSpan>,
@@ -128,13 +119,21 @@ pub struct ArtistResponse {
     #[serde(default)]
     pub former_members: Vec<ArtistMember>,
     pub discography: Discography,
+    #[serde(default)]
+    pub release_groups_loaded: usize,
+    #[serde(default)]
+    pub release_groups_total: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtistReleaseGroupsPage {
+    pub items: Vec<ReleaseGroupItem>,
+    pub total: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Track {
-    pub id: String,
-    pub recording_id: String,
-    pub position: Option<u64>,
     pub number: Option<String>,
     pub title: String,
     pub length: Option<u64>,
@@ -174,22 +173,18 @@ pub struct ArtistCredit {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseGroupSummary {
     pub id: String,
-    pub title: String,
     pub primary_type: Option<String>,
     pub secondary_types: Vec<String>,
     pub first_release_date: Option<String>,
-    pub cover_art_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Edition {
     pub id: String,
     pub title: String,
-    pub status: Option<String>,
     pub date: Option<String>,
     pub country: Option<String>,
     pub format: Option<String>,
-    pub is_master: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -199,7 +194,6 @@ pub struct ReleaseResponse {
     pub editions: Vec<Edition>,
     #[serde(default)]
     pub editions_total: usize,
-    pub master_release_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,17 +272,13 @@ pub struct ArtistHit {
     pub aliases: Vec<String>,
     pub disambiguation: Option<String>,
     pub country: Option<String>,
-    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseGroupHit {
     pub id: String,
-    #[serde(default)]
-    pub release_group_id: Option<String>,
     pub title: String,
     pub artist_credit: String,
-    pub primary_type: Option<String>,
     pub first_release_date: Option<String>,
     pub cover_art_url: String,
 }
@@ -311,4 +301,10 @@ pub struct SearchResponse {
     pub artists: Vec<ArtistHit>,
     pub releases: Vec<ReleaseGroupHit>,
     pub recordings: Vec<RecordingHit>,
+    #[serde(default)]
+    pub artists_total: usize,
+    #[serde(default)]
+    pub releases_total: usize,
+    #[serde(default)]
+    pub recordings_total: usize,
 }

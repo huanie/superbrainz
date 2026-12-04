@@ -1,9 +1,9 @@
 use nsh_base::{nav_page, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::prelude::*;
 
 use crate::ui;
 
-pub fn home() -> Screen {
+pub fn home() -> NavPage {
     nav_page().title("Discover").child(ui::page_scroll(
         960.0,
         view()

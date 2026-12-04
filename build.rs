@@ -1,8 +1,6 @@
-//! Embeds optional OAuth build configuration from `.env` into `option_env!` at compile time.
+use std::fs;
 
-use std::{fs, path::PathBuf};
-
-const KEYS: &[&str] = &[
+const ENV_KEYS: &[&str] = &[
     "MB_CLIENT_ID",
     "MB_CLIENT_SECRET",
     "CB_CLIENT_ID",
@@ -11,43 +9,32 @@ const KEYS: &[&str] = &[
 ];
 
 fn main() {
-    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let env_path = manifest_dir.join(".env");
-    println!("cargo:rerun-if-changed={}", env_path.display());
-    for key in KEYS {
+    println!("cargo:rerun-if-changed=.env");
+    for key in ENV_KEYS {
         println!("cargo:rerun-if-env-changed={key}");
     }
 
-    let Ok(contents) = fs::read_to_string(&env_path) else {
+    let Ok(contents) = fs::read_to_string(".env") else {
         return;
     };
-
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
+    for line in contents.lines() {
+        let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((key, raw_value)) = line.split_once('=') else {
             continue;
         };
         let key = key.trim();
-        if !KEYS.contains(&key) || std::env::var_os(key).is_some() {
+        if !ENV_KEYS.contains(&key) || std::env::var_os(key).is_some() {
             continue;
         }
-        let value = unquote(value.trim());
-        if !value.is_empty() {
-            println!("cargo:rustc-env={key}={value}");
-        }
-    }
-}
-
-fn unquote(value: &str) -> &str {
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
+        let value = raw_value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        println!("cargo:rustc-env={key}={value}");
     }
 }

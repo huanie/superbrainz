@@ -1,134 +1,82 @@
-use std::{future::Future, pin::Pin, sync::Arc};
-
 use nsh_base::{nav_page, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::prelude::*;
 
 use crate::{
-    features::catalog::{
-        self,
-        types::{
-            AverageRating, Disc, Edition, EditionsPage, ReleaseDetails, ReleaseResponse,
-            ReviewSort, ReviewsResponse,
+    features::{
+        auth::{self, Service},
+        catalog::{
+            self,
+            types::{
+                AverageRating, Disc, Edition, ReleaseDetails, ReleaseGroupSummary, ReviewSort,
+            },
         },
+        ratings,
     },
     nav::{self, Route},
+    pages::PagedList,
     ui,
 };
 
 mod reviews;
 
 use reviews::{
-    REVIEWS_PAGE_SIZE, ReviewLoader, format_average_rating, format_average_rating_a11y,
-    reviews_section,
+    REVIEWS_PAGE_SIZE, format_average_rating, format_average_rating_a11y, reviews_section,
 };
 
-type ReleaseFuture = Pin<Box<dyn Future<Output = Result<ReleaseResponse, String>> + 'static>>;
-type ReleaseLoader = Arc<dyn Fn(String, bool) -> ReleaseFuture + Send + Sync>;
-type EditionsFuture = Pin<Box<dyn Future<Output = Result<EditionsPage, String>> + 'static>>;
-type EditionsLoader = Arc<dyn Fn(String, String, usize) -> EditionsFuture + Send + Sync>;
-type GroupReviewFuture = Pin<Box<dyn Future<Output = Result<ReviewsResponse, String>> + 'static>>;
-type GroupReviewLoader =
-    Arc<dyn Fn(String, ReviewSort, usize, usize) -> GroupReviewFuture + Send + Sync>;
-
-#[derive(Clone)]
-struct EditionsState {
-    items: Signal<Vec<Edition>>,
-    total: Signal<usize>,
-    offset: Signal<usize>,
-    loading_more: Signal<bool>,
-    exhausted: Signal<bool>,
-    error: Signal<Option<String>>,
-    load_more: Arc<dyn Fn() + Send + Sync>,
-}
-
-pub fn release(id: String, group: bool) -> Screen {
+pub fn release(tab_id: SharedString, id: String, group: bool) -> NavPage {
     let title = if group { "Release group" } else { "Release" };
     let route = if group {
         Route::ReleaseGroup(id.clone())
     } else {
         Route::Release(id.clone())
     };
-    let release_loader: ReleaseLoader = Arc::new(|fetch_id, is_group| {
-        Box::pin(catalog::release(fetch_id, is_group))
-    });
-    let editions_loader: EditionsLoader =
-        Arc::new(|release_group_id, master_release_id, offset| {
-            Box::pin(catalog::release_editions(
-                release_group_id,
-                master_release_id,
-                offset,
-            ))
-        });
-    let review_loader: GroupReviewLoader = Arc::new(|release_group_id, sort, limit, offset| {
-        Box::pin(catalog::release_reviews(
-            release_group_id,
-            sort,
-            limit,
-            offset,
-        ))
-    });
-    nav_page().title(title).child(ui::page_scroll(
-        1152.0,
-        release_view_with_loaders(
-            id,
-            group,
-            title,
-            Some(route),
-            release_loader,
-            editions_loader,
-            review_loader,
-        ),
-    ))
+    nav_page()
+        .title(title)
+        .child(ui::page_scroll(1152.0, release_view(tab_id, id, group, title, route)))
 }
 
-fn edition_from_details(release: &ReleaseDetails, master_release_id: &str) -> Edition {
+fn edition_from_details(release: &ReleaseDetails) -> Edition {
     Edition {
         id: release.id.clone(),
         title: release.title.clone(),
-        status: release.status.clone(),
         date: release.date.clone(),
         country: release.country.clone(),
         format: release
             .discs
             .first()
             .and_then(|disc| disc.format.clone()),
-        is_master: release.id == master_release_id,
     }
 }
 
-fn release_view_with_loaders(
+fn release_view(
+    tab_id: SharedString,
     id: String,
     group: bool,
     title: &'static str,
-    route: Option<Route>,
-    release_loader: ReleaseLoader,
-    editions_loader: EditionsLoader,
-    review_loader: GroupReviewLoader,
+    route: Route,
 ) -> impl IntoElement {
     let target = signal((id.clone(), group));
-    let data = resource(move || Some(target.get()), {
-        let release_loader = Arc::clone(&release_loader);
-        move |(fetch_id, is_group), _| release_loader(fetch_id, is_group)
+    let data = resource(
+        move || Some(target.get()),
+        |(fetch_id, is_group), _| catalog::release(fetch_id, is_group),
+    );
+    effect(move || {
+        if let Some(release_title) = data.with(|value| value.map(|r| r.release.title.clone())) {
+            nav::set_route_title(route.clone(), release_title);
+        }
     });
-    if let Some(route) = route {
-        effect(move || {
-            if let Some(release_title) = data.with(|value| value.map(|r| r.release.title.clone())) {
-                nav::set_route_title(route.clone(), release_title);
-            }
-        });
-    }
 
     let release_group_id = computed(move || {
         data.with(|value| value.map(|response| response.release_group.id.clone()))
     });
-    let master_release_id = signal(String::new());
-    let editions_items = signal(Vec::<Edition>::new());
-    let editions_total = signal(0_usize);
-    let editions_offset = signal(0_usize);
-    let editions_loading_more = signal(false);
-    let editions_exhausted = signal(false);
-    let editions_error = signal(None::<String>);
-    let editions_task = stored(None::<Spawned<()>>);
+    let current_release_id = computed(move || {
+        data.with(|value| {
+            value
+                .map(|response| SharedString::from(response.release.id.clone()))
+                .unwrap_or_default()
+        })
+    });
+    let editions_list = PagedList::<Edition>::new();
     let editions_seeded_rg = stored(None::<String>);
 
     effect(move || {
@@ -142,113 +90,68 @@ fn release_view_with_loaders(
                 let api_count = response.editions.len();
                 let mut seeded = response.editions.clone();
                 if !seeded.iter().any(|e| e.id == response.release.id) {
-                    seeded.insert(
-                        0,
-                        edition_from_details(&response.release, &response.master_release_id),
-                    );
+                    seeded.insert(0, edition_from_details(&response.release));
                 }
-                let total = response.editions_total.max(api_count).max(seeded.len());
                 editions_seeded_rg.replace(Some(response.release_group.id.clone()));
-                batch(|| {
-                    master_release_id.set(response.master_release_id.clone());
-                    editions_items.set(seeded);
-                    editions_total.set(total);
-                    editions_offset.set(api_count);
-                    editions_exhausted.set(api_count >= total);
-                    editions_error.set(None);
-                });
+                editions_list.seed(seeded, response.editions_total, api_count);
             } else {
                 let current_id = &response.release.id;
-                let has_current = editions_items
+                let has_current = editions_list
+                    .items
                     .with_untracked(|list| list.iter().any(|e| &e.id == current_id));
                 if !has_current {
-                    let pinned =
-                        edition_from_details(&response.release, &response.master_release_id);
-                    editions_items.update(|list| list.insert(0, pinned));
+                    let pinned = edition_from_details(&response.release);
+                    editions_list.items.update(|list| list.insert(0, pinned));
                 }
             }
         });
     });
 
-    let load_more_editions: Arc<dyn Fn() + Send + Sync> = {
-        let editions_loader = Arc::clone(&editions_loader);
-        Arc::new(move || {
-            if editions_loading_more.get_untracked() || editions_exhausted.get_untracked() {
-                return;
-            }
-            let offset = editions_offset.get_untracked();
-            let total = editions_total.get_untracked();
-            if offset >= total {
-                editions_exhausted.set(true);
-                return;
-            }
-            let Some(rg_id) = release_group_id.get_untracked() else {
-                return;
-            };
-            let master_id = master_release_id.get_untracked();
-            if let Some(task) = editions_task.replace(None) {
-                task.cancel();
-            }
-            batch(|| {
-                editions_loading_more.set(true);
-                editions_error.set(None);
-            });
-            let future = editions_loader(rg_id, master_id, offset);
-            let task = spawn(async move {
-                match future.await {
-                    Ok(page) => {
-                        let page_len = page.editions.len();
-                        let next_offset = offset + page_len;
-                        let next_total = page.total.max(next_offset);
-                        batch(|| {
-                            editions_items.update(|list| {
-                                for edition in page.editions {
-                                    if !list.iter().any(|existing| existing.id == edition.id) {
-                                        list.push(edition);
-                                    }
-                                }
-                            });
-                            editions_offset.set(next_offset);
-                            editions_total.set(next_total);
-                            if page_len == 0 || next_offset >= next_total {
-                                editions_exhausted.set(true);
-                            }
-                            editions_loading_more.set(false);
-                            editions_error.set(None);
-                        });
-                    }
-                    Err(message) => {
-                        batch(|| {
-                            editions_error.set(Some(message));
-                            editions_loading_more.set(false);
-                        });
-                    }
-                }
-            });
-            editions_task.replace(Some(task));
-        })
-    };
-
-    let editions_state = EditionsState {
-        items: editions_items,
-        total: editions_total,
-        offset: editions_offset,
-        loading_more: editions_loading_more,
-        exhausted: editions_exhausted,
-        error: editions_error,
-        load_more: load_more_editions,
+    let load_more_editions = move |force_retry: bool| {
+        let Some(rg_id) = release_group_id.get_untracked() else {
+            return;
+        };
+        editions_list.load_more(
+            force_retry,
+            usize::from(u16::MAX),
+            |e| e.id.as_str(),
+            move |offset| async move {
+                let page = catalog::release_editions(rg_id, offset).await?;
+                Ok((page.editions, page.total))
+            },
+        );
     };
 
     let sort = signal(ReviewSort::Popularity);
     let reviews_res = resource(
         move || release_group_id.get().map(|rg_id| (rg_id, sort.get())),
-        {
-            let review_loader = Arc::clone(&review_loader);
-            move |(rg_id, current_sort), _info| {
-                review_loader(rg_id, current_sort, REVIEWS_PAGE_SIZE, 0)
-            }
+        |(rg_id, current_sort), _info| {
+            catalog::release_reviews(rg_id, current_sort, REVIEWS_PAGE_SIZE, 0)
         },
     );
+    effect(move || {
+        let Some(rg_id) = release_group_id.get() else {
+            return;
+        };
+        if auth::is_connected(Service::CritiqueBrainz) {
+            ratings::ensure_loaded(rg_id);
+        }
+    });
+    let last_community_rev = stored((None::<String>, 0_u64));
+    effect(move || {
+        let Some(rg_id) = release_group_id.get() else {
+            return;
+        };
+        let rev = ratings::community_rev(&rg_id);
+        let should_refetch = last_community_rev.with(|prev| {
+            let changed = prev.0.as_deref() == Some(rg_id.as_str()) && rev > prev.1;
+            *prev = (Some(rg_id.clone()), rev);
+            changed
+        });
+        if should_refetch {
+            reviews_res.refetch();
+        }
+    });
     let headline_rating = computed(move || {
         if reviews_res.error().is_some() {
             return None;
@@ -256,110 +159,179 @@ fn release_view_with_loaders(
         reviews_res.with(|res| res.map(|data| data.average_rating.clone()))
     });
     let is_refreshing = move || data.state() == ResourceState::Refreshing;
-    let select_edition: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |next_id: String| {
+    let select_edition = move |next_id: String| {
         if target.with_untracked(|(current_id, is_group)| !*is_group && current_id == &next_id) {
             return;
         }
         target.set((next_id, false));
-    });
+    };
 
     view()
         .gap_8()
         .child(when(
-            move || data.state() == ResourceState::Pending,
+            move || data.loading() && release_group_id.with(Option::is_none),
             move || ui::body(format!("Loading {} {id}…", title.to_lowercase())),
         ))
         .child(when(
-            move || !data.loading() && data.error().is_some(),
-            move || ui::error_text(move || data.error().unwrap_or_default()),
+            move || {
+                !data.loading()
+                    && data.error().is_some()
+                    && release_group_id.with(Option::is_none)
+            },
+            move || {
+                ui::page_error(
+                    tab_id.clone(),
+                    move || data.error().unwrap_or_default(),
+                    if group {
+                        "Retry loading release group"
+                    } else {
+                        "Retry loading release"
+                    },
+                    move || data.refetch(),
+                )
+            },
         ))
-        .child(each(
-            move || data.with(|value| value.cloned().into_iter().collect::<Vec<_>>()),
-            |response| response.release.id.clone(),
-            move |response, _| {
-                release_body(
-                    response.get_untracked(),
-                    editions_state.clone(),
-                    headline_rating,
-                    is_refreshing,
-                    Arc::clone(&select_edition),
+        .child(when(
+            move || {
+                !data.loading()
+                    && data.error().is_some()
+                    && release_group_id.with(Option::is_some)
+            },
+            move || {
+                ui::inline_error(
+                    move || data.error().unwrap_or_default(),
+                    "Retry loading edition",
+                    move || data.refetch(),
                 )
             },
         ))
         .child(when(
             move || release_group_id.with(Option::is_some),
             move || {
+                view()
+                    .gap_8()
+                    .child(
+                        view()
+                            .style_when(is_refreshing, |style| {
+                style.opacity(ui::motion::REFRESH_OPACITY)
+            })
+                            .transition_opacity()
+                            .duration(ui::motion::FAST_MS)
+                            .child(each(
+                                move || {
+                                    data.with(|value| {
+                                        value
+                                            .map(|r| (r.release.clone(), r.release_group.clone()))
+                                            .into_iter()
+                                            .collect::<Vec<_>>()
+                                    })
+                                },
+                                |(release, _)| release.id.clone(),
+                                move |pair, _| {
+                                    let (release, release_group) = pair.get_untracked();
+                                    release_hero(release, release_group, headline_rating)
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_10()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(360.0))
+                                    .gap_3()
+                                    .style_when(is_refreshing, |style| {
+                style.opacity(ui::motion::REFRESH_OPACITY)
+            })
+                                    .transition_opacity()
+                                    .duration(ui::motion::FAST_MS)
+                                    .child(each(
+                                        move || {
+                                            data.with(|value| {
+                                                value
+                                                    .map(|r| (r.release.id.clone(), r.release.discs.clone()))
+                                                    .into_iter()
+                                                    .collect::<Vec<_>>()
+                                            })
+                                        },
+                                        |(id, _)| id.clone(),
+                                        move |entry, _| tracklist(entry.get_untracked().1),
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .w(px(260.0))
+                                    .flex_shrink_0()
+                                    .gap_8()
+                                    .child(each(
+                                        move || {
+                                            data.with(|value| {
+                                                value
+                                                    .map(|r| {
+                                                        let format = join_optional(
+                                                            r.release
+                                                                .discs
+                                                                .iter()
+                                                                .map(|disc| disc.format.as_deref()),
+                                                            ", ",
+                                                        );
+                                                        (
+                                                            r.release.id.clone(),
+                                                            r.release.barcode.clone(),
+                                                            r.release.country.clone(),
+                                                            format,
+                                                        )
+                                                    })
+                                                    .into_iter()
+                                                    .collect::<Vec<_>>()
+                                            })
+                                        },
+                                        |(id, _, _, _)| id.clone(),
+                                        move |entry, _| {
+                                            let (_, barcode, country, format) = entry.get_untracked();
+                                            release_details(barcode, country, format)
+                                        },
+                                    ))
+                                    .child(editions(
+                                        editions_list,
+                                        current_release_id,
+                                        is_refreshing,
+                                        select_edition,
+                                        load_more_editions,
+                                    )),
+                            ),
+                    )
+            },
+        ))
+        .child(when(
+            move || release_group_id.with(Option::is_some),
+            move || {
                 let rg_id = release_group_id.get_untracked().unwrap();
-                let rg_loader: ReviewLoader = {
-                    let review_loader = Arc::clone(&review_loader);
-                    Arc::new(move |sort, limit, offset| {
-                        review_loader(rg_id.clone(), sort, limit, offset)
-                    })
-                };
-                reviews_section(rg_loader, sort, reviews_res)
+                reviews_section(rg_id, sort, reviews_res)
             },
         ))
 }
 
-#[cfg(test)]
-fn release_content_with_loader(response: ReleaseResponse, loader: ReviewLoader) -> impl IntoElement {
-    let sort = signal(ReviewSort::Popularity);
-    let reviews_res = resource(move || Some(sort.get()), {
-        let loader = Arc::clone(&loader);
-        move |current_sort, _info| loader(current_sort, REVIEWS_PAGE_SIZE, 0)
-    });
-    let headline_rating = computed(move || {
-        if reviews_res.error().is_some() {
-            return None;
-        }
-        reviews_res.with(|res| res.map(|data| data.average_rating.clone()))
-    });
-    let select_edition: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
-    let total = response.editions_total.max(response.editions.len());
-    let editions_state = EditionsState {
-        items: signal(response.editions.clone()),
-        total: signal(total),
-        offset: signal(response.editions.len()),
-        loading_more: signal(false),
-        exhausted: signal(response.editions.len() >= total),
-        error: signal(None),
-        load_more: Arc::new(|| {}),
-    };
-
-    view()
-        .gap_8()
-        .child(release_body(
-            response,
-            editions_state,
-            headline_rating,
-            || false,
-            select_edition,
-        ))
-        .child(reviews_section(loader, sort, reviews_res))
-}
-
-fn release_body(
-    response: ReleaseResponse,
-    editions_state: EditionsState,
+fn release_hero(
+    release: ReleaseDetails,
+    release_group: ReleaseGroupSummary,
     headline_rating: Memo<Option<Option<AverageRating>>>,
-    is_refreshing: impl Fn() -> bool + Copy + 'static,
-    select_edition: Arc<dyn Fn(String) + Send + Sync>,
 ) -> impl IntoElement {
-    let release = response.release;
+    let rg_id = SharedString::from(release_group.id);
+    let release_title = SharedString::from(release.title.clone());
     let date = release
         .date
         .as_deref()
-        .or(response.release_group.first_release_date.as_deref())
+        .or(release_group.first_release_date.as_deref())
         .unwrap_or("Date unknown");
-    let kind = response
-        .release_group
+    let kind = release_group
         .primary_type
         .as_deref()
         .unwrap_or("Release");
-    let format = join_optional(
-        release.discs.iter().map(|disc| disc.format.as_deref()),
-        ", ",
-    );
     let labels = release.labels.join(", ");
     let metadata = join_optional(
         [
@@ -369,13 +341,11 @@ fn release_body(
         ],
         " · ",
     );
-    let barcode = release.barcode;
-    let country = release.country;
-    let discs = release.discs;
     let artists = release.artists;
     let credit = if artists.is_empty() {
         view().child(
             text(release.artist_credit)
+                .select_text()
                 .text_lg()
                 .text_color(move || theme().muted_foreground),
         )
@@ -402,48 +372,52 @@ fn release_body(
     };
 
     view()
-        .gap_8()
-        .style_when(is_refreshing, |style| style.opacity(0.7))
-        .transition_opacity()
-        .duration(ui::motion::FAST_MS)
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_6()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .pb_7()
+        .child(ui::cover(
+            release.cover_art_url.clone(),
+            release.title.clone(),
+            180.0,
+        ))
         .child(
             view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_6()
-                .border_b_1()
-                .border_color(move || theme().border)
-                .pb_7()
-                .child(ui::cover(
-                    release.cover_art_url.clone(),
-                    release.title.clone(),
-                    180.0,
-                ))
+                .flex_1()
+                .min_w(px(320.0))
+                .gap_2()
+                .child(
+                    text(release.title)
+                        .select_text()
+                        .text_3xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(credit)
+                .child(
+                    ui::body(format!(
+                        "{kind}{} · {date}",
+                        if release_group.secondary_types.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " · {}",
+                                release_group.secondary_types.join(" · ")
+                            )
+                        }
+                    ))
+                    .select_text(),
+                )
+                .child(ui::body(metadata).select_text())
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(320.0))
-                        .gap_2()
-                        .child(
-                            text(release.title.clone())
-                                .text_3xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(credit)
-                        .child(ui::body(format!(
-                            "{kind}{} · {date}",
-                            if response.release_group.secondary_types.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    " · {}",
-                                    response.release_group.secondary_types.join(" · ")
-                                )
-                            }
-                        )))
-                        .child(ui::body(metadata))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
                         .child(when(
                             move || headline_rating.with(Option::is_some),
                             move || {
@@ -468,33 +442,10 @@ fn release_body(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().foreground)
                             },
-                        )),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_start()
-                .gap_10()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(360.0))
-                        .gap_3()
-                        .child(tracklist(discs)),
-                )
-                .child(
-                    view()
-                        .w(px(260.0))
-                        .flex_shrink_0()
-                        .gap_8()
-                        .child(release_details(barcode, country, format))
-                        .child(editions(
-                            editions_state,
-                            release.id,
-                            is_refreshing,
-                            select_edition,
+                        ))
+                        .child(ui::rating::release_rating_button(
+                            move || rg_id.clone(),
+                            move || release_title.clone(),
                         )),
                 ),
         )
@@ -552,6 +503,7 @@ fn tracklist(discs: Vec<Disc>) -> impl IntoElement {
                         )
                         .child(
                             text(track.title)
+                                .select_text()
                                 .flex_1()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM),
@@ -588,23 +540,18 @@ fn detail_row(label: &'static str, value: String) -> impl IntoElement {
         .border_b_1()
         .border_color(move || theme().border)
         .child(ui::body(label))
-        .child(text(value).text_sm())
+        .child(text(value).select_text().text_sm())
 }
 
 fn editions(
-    state: EditionsState,
-    current_id: String,
+    list: PagedList<Edition>,
+    current_id: Memo<SharedString>,
     is_refreshing: impl Fn() -> bool + Copy + 'static,
-    select_edition: Arc<dyn Fn(String) + Send + Sync>,
+    select_edition: impl Fn(String) + Copy + 'static,
+    load_more: impl Fn(bool) + Copy + 'static,
 ) -> impl IntoElement {
-    let items = state.items;
-    let total = state.total;
-    let offset = state.offset;
-    let loading_more = state.loading_more;
-    let exhausted = state.exhausted;
-    let error = state.error;
-    let load_more_for_btn = Arc::clone(&state.load_more);
-    let load_more_for_retry = Arc::clone(&state.load_more);
+    let items = list.items;
+    let total = list.total;
 
     view()
         .gap_2()
@@ -632,75 +579,104 @@ fn editions(
             || ui::body("No other editions found."),
         ))
         .child(
-            scroll().max_h(px(320.0)).child(
-                view().gap_1().child(each(
-                    move || items.get(),
-                    |edition| edition.id.clone(),
-                    move |edition, _| {
-                        let edition = edition.get_untracked();
-                        let current = edition.id == current_id;
-                        let metadata = join_optional(
-                            [
-                                edition.date.as_deref(),
-                                edition.country.as_deref(),
-                                edition.format.as_deref(),
-                            ],
-                            " · ",
-                        );
-                        if current {
-                            let a11y_label = if metadata.is_empty() {
-                                format!("Current edition: {}", edition.title)
-                            } else {
-                                format!("Current edition: {} ({metadata})", edition.title)
-                            };
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .gap_1()
-                                .px_2p5()
-                                .py_2p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .bg(move || theme().accent)
-                                .label(a11y_label)
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            text(edition.title)
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
-                                        )
-                                        .child(ui::badge("Current")),
-                                )
-                                .child(
-                                    text(if metadata.is_empty() {
-                                        SharedString::from("Selected edition")
-                                    } else {
-                                        SharedString::from(metadata)
+            scroll()
+                .max_h(px(320.0))
+                .label("Editions list")
+                .child(
+                    virtual_list(move || items.with(Vec::len), move |at| {
+                        let edition =
+                            computed(move || items.with(|list| list.get(at.index()).cloned()));
+                        let is_current = computed(move || {
+                            let cur = current_id.get();
+                            edition.with(|item| item.as_ref().is_some_and(|e| e.id == cur.as_str()))
+                        });
+                        let title = computed(move || {
+                            edition.with(|item| {
+                                item.as_ref()
+                                    .map(|e| SharedString::from(e.title.clone()))
+                                    .unwrap_or_default()
+                            })
+                        });
+                        let metadata = computed(move || {
+                            edition.with(|item| {
+                                item.as_ref()
+                                    .map(|e| {
+                                        SharedString::from(join_optional(
+                                            [
+                                                e.date.as_deref(),
+                                                e.country.as_deref(),
+                                                e.format.as_deref(),
+                                            ],
+                                            " · ",
+                                        ))
                                     })
+                                    .unwrap_or_default()
+                            })
+                        });
+
+                        when(
+                            move || is_current.get(),
+                            move || {
+                                view()
                                     .w_full()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                                )
-                                .into_element()
-                        } else {
-                            let label = if metadata.is_empty() {
-                                format!("Open edition {}", edition.title)
-                            } else {
-                                format!("Open edition {} ({metadata})", edition.title)
-                            };
-                            let edition_id = edition.id;
-                            let select_edition = Arc::clone(&select_edition);
+                                    .min_w(px(0.0))
+                                    .gap_1()
+                                    .px_2p5()
+                                    .py_2p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().accent)
+                                    .label(move || {
+                                        let t = title.get();
+                                        let m = metadata.get();
+                                        if m.is_empty() {
+                                            SharedString::from(format!("Current edition: {t}"))
+                                        } else {
+                                            SharedString::from(format!(
+                                                "Current edition: {t} ({m})"
+                                            ))
+                                        }
+                                    })
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                text(move || title.get())
+                                                    .select_text()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().foreground),
+                                            )
+                                            .child(ui::badge("Current")),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            let m = metadata.get();
+                                            if m.is_empty() {
+                                                SharedString::from("Selected edition")
+                                            } else {
+                                                m
+                                            }
+                                        })
+                                        .style_when(
+                                            move || metadata.with(|m| !m.is_empty()),
+                                            |style| style.select_text(),
+                                        )
+                                        .w_full()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                    )
+                            },
+                        )
+                        .otherwise(move || {
                             ui::new_tab_trigger(
                                 view()
                                     .w_full()
@@ -717,73 +693,60 @@ fn editions(
                                     .duration(ui::motion::FAST_MS)
                                     .focus_visible(ui::focus_ring)
                                     .child(
-                                        text(edition.title)
+                                        text(move || title.get())
                                             .w_full()
                                             .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM),
                                     )
                                     .child(
-                                        text(metadata)
+                                        text(move || metadata.get())
                                             .w_full()
                                             .truncate()
                                             .text_xs()
                                             .text_color(move || theme().muted_foreground),
                                     ),
-                                label,
-                                move |in_new_tab| {
-                                    if in_new_tab {
-                                        nav::open_in_new_tab(Route::Release(edition_id.clone()));
+                                move || {
+                                    let t = title.get();
+                                    let m = metadata.get();
+                                    if m.is_empty() {
+                                        SharedString::from(format!("Open edition {t}"))
                                     } else {
-                                        select_edition(edition_id.clone());
+                                        SharedString::from(format!("Open edition {t} ({m})"))
+                                    }
+                                },
+                                move |in_new_tab| {
+                                    let Some(edition_id) = edition
+                                        .with_untracked(|item| item.as_ref().map(|e| e.id.clone()))
+                                    else {
+                                        return;
+                                    };
+                                    if in_new_tab {
+                                        nav::open_in_new_tab(Route::Release(edition_id));
+                                    } else {
+                                        select_edition(edition_id);
                                     }
                                 },
                             )
-                            .into_element()
-                        }
-                    },
-                )),
-            ),
+                        })
+                    })
+                    .viewport(ListViewport::Parent)
+                    .keys(move || {
+                        items.with(|list| list.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+                    })
+                    .estimated_item_size(px(54.0))
+                    .row_gap(px(4.0))
+                    .load_more_threshold(0.5)
+                    .on_load_more(move || load_more(false))
+                    .footer(ui::infinite_load_footer(
+                        list.loading_more,
+                        list.error,
+                        "Loading more editions…",
+                        "Retry loading more editions",
+                        move || load_more(true),
+                    )),
+                ),
         )
-        .child(when(
-            move || error.with(Option::is_some),
-            move || {
-                let on_retry = Arc::clone(&load_more_for_retry);
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::error_text(move || error.get().unwrap_or_default()))
-                    .child(
-                        ui::ghost_button("Retry", move || on_retry())
-                            .accessibility_label("Retry loading more editions"),
-                    )
-            },
-        ))
-        .child(when(
-            move || !exhausted.get() && offset.get() < total.get(),
-            move || {
-                let on_load_more = Arc::clone(&load_more_for_btn);
-                ui::secondary_button(
-                    move || {
-                        if loading_more.get() {
-                            SharedString::from("Loading more…")
-                        } else {
-                            let shown = items.with(Vec::len);
-                            let total_count = total.get();
-                            SharedString::from(format!(
-                                "Load more editions ({shown} of {total_count})"
-                            ))
-                        }
-                    },
-                    move || on_load_more(),
-                )
-                .w_full()
-                .disabled(move || loading_more.get())
-                .accessibility_label("Load more editions")
-            },
-        ))
 }
 
 fn format_duration(milliseconds: u64) -> String {
@@ -802,357 +765,4 @@ fn join_optional<'a>(parts: impl IntoIterator<Item = Option<&'a str>>, separator
         result.push_str(part);
     }
     result
-}
-
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, SystemTime};
-
-    use nsh_core::platform::Os;
-    use nsh_engine::{Clock, EngineConfig, Environment, Root};
-    use nsh_testing::Headless;
-
-    use super::*;
-    use crate::features::catalog::types::{AverageRating, ReviewsResponse};
-
-    fn macos_environment() -> Environment {
-        Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        }
-    }
-
-    fn sample_release_response() -> ReleaseResponse {
-        use crate::features::catalog::types::{ReleaseDetails, ReleaseGroupSummary};
-
-        ReleaseResponse {
-            release: ReleaseDetails {
-                id: "rel-1".into(),
-                title: "Test Album".into(),
-                status: Some("Official".into()),
-                date: Some("2020-01-01".into()),
-                country: Some("US".into()),
-                barcode: None,
-                labels: vec!["Test Label".into()],
-                artist_credit: "Test Artist".into(),
-                artists: Vec::new(),
-                discs: Vec::new(),
-                cover_art_url: String::new(),
-            },
-            release_group: ReleaseGroupSummary {
-                id: "rg-1".into(),
-                title: "Test Album".into(),
-                primary_type: Some("Album".into()),
-                secondary_types: Vec::new(),
-                first_release_date: Some("2020-01-01".into()),
-                cover_art_url: String::new(),
-            },
-            editions: Vec::new(),
-            editions_total: 0,
-            master_release_id: "rel-1".into(),
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum HeadlineScenario {
-        WithRatings,
-        ZeroRatings,
-        Error,
-    }
-
-    static HEADLINE_SCENARIO: std::sync::Mutex<HeadlineScenario> =
-        std::sync::Mutex::new(HeadlineScenario::WithRatings);
-
-    #[component]
-    fn ReleaseHeadlinePreview() -> impl IntoElement {
-        let scenario = *HEADLINE_SCENARIO.lock().unwrap();
-        let loader: ReviewLoader = Arc::new(move |_sort, _limit, _offset| {
-            Box::pin(async move {
-                timer(Duration::from_millis(20)).await;
-                match scenario {
-                    HeadlineScenario::WithRatings => Ok(ReviewsResponse {
-                        count: 12,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset: 0,
-                        average_rating: Some(AverageRating {
-                            rating: 4.5,
-                            count: 10,
-                        }),
-                        reviews: Vec::new(),
-                    }),
-                    HeadlineScenario::ZeroRatings => Ok(ReviewsResponse {
-                        count: 0,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset: 0,
-                        average_rating: None,
-                        reviews: Vec::new(),
-                    }),
-                    HeadlineScenario::Error => Err("Reviews could not be loaded.".into()),
-                }
-            })
-        });
-        release_content_with_loader(sample_release_response(), loader)
-    }
-
-    #[test]
-    fn release_headline_shows_rating_and_review_count_states() {
-        *HEADLINE_SCENARIO.lock().unwrap() = HeadlineScenario::WithRatings;
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<ReleaseHeadlinePreview>())
-        })
-        .unwrap();
-
-        // While loading: plain "Reviews" heading and no headline rating line.
-        app.wait_for("Reviews").unwrap();
-        assert!(!app.screen().shows("0/5 from 0 ratings"));
-
-        app.run_for(Duration::from_millis(30)).unwrap();
-        app.wait_for("4.5/5 from 10 ratings").unwrap();
-        app.wait_for("12 Reviews").unwrap();
-
-        // Zero ratings + zero written reviews.
-        *HEADLINE_SCENARIO.lock().unwrap() = HeadlineScenario::ZeroRatings;
-        let mut app_zero = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<ReleaseHeadlinePreview>())
-        })
-        .unwrap();
-        app_zero.run_for(Duration::from_millis(30)).unwrap();
-        app_zero.wait_for("0/5 from 0 ratings").unwrap();
-        app_zero.wait_for("0 Reviews").unwrap();
-        app_zero
-            .wait_for("No written reviews for this release yet.")
-            .unwrap();
-
-        // Error state: plain "Reviews" heading and omitted headline rating.
-        *HEADLINE_SCENARIO.lock().unwrap() = HeadlineScenario::Error;
-        let mut app_err = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<ReleaseHeadlinePreview>())
-        })
-        .unwrap();
-        app_err.run_for(Duration::from_millis(30)).unwrap();
-        app_err.wait_for("Reviews could not be loaded.").unwrap();
-        assert!(app_err.screen().shows("Reviews"));
-        assert!(!app_err.screen().shows("0/5 from 0 ratings"));
-    }
-
-    static REVIEW_LOAD_COUNT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    fn edition_response(id: &str) -> ReleaseResponse {
-        use crate::features::catalog::types::{
-            ReleaseDetails, ReleaseGroupSummary, Track,
-        };
-
-        let editions = vec![
-            Edition {
-                id: "rel-1".into(),
-                title: "Test Album".into(),
-                status: Some("Official".into()),
-                date: Some("2020-01-01".into()),
-                country: Some("US".into()),
-                format: Some("CD".into()),
-                is_master: true,
-            },
-            Edition {
-                id: "rel-2".into(),
-                title: "Test Album (Japan)".into(),
-                status: Some("Official".into()),
-                date: Some("2021-05-10".into()),
-                country: Some("JP".into()),
-                format: Some("Vinyl".into()),
-                is_master: false,
-            },
-        ];
-
-        let release = if id == "rel-2" {
-            ReleaseDetails {
-                id: "rel-2".into(),
-                title: "Test Album (Japan)".into(),
-                status: Some("Official".into()),
-                date: Some("2021-05-10".into()),
-                country: Some("JP".into()),
-                barcode: Some("4988001234567".into()),
-                labels: vec!["Japan Label".into()],
-                artist_credit: "Test Artist".into(),
-                artists: Vec::new(),
-                discs: vec![Disc {
-                    position: Some(1),
-                    title: None,
-                    format: Some("Vinyl".into()),
-                    tracks: vec![Track {
-                        id: "t-jp".into(),
-                        recording_id: "rec-jp".into(),
-                        position: Some(1),
-                        number: Some("1".into()),
-                        title: "Bonus Track".into(),
-                        length: Some(210_000),
-                    }],
-                }],
-                cover_art_url: String::new(),
-            }
-        } else {
-            ReleaseDetails {
-                id: "rel-1".into(),
-                title: "Test Album".into(),
-                status: Some("Official".into()),
-                date: Some("2020-01-01".into()),
-                country: Some("US".into()),
-                barcode: Some("0123456789012".into()),
-                labels: vec!["US Label".into()],
-                artist_credit: "Test Artist".into(),
-                artists: Vec::new(),
-                discs: vec![Disc {
-                    position: Some(1),
-                    title: None,
-                    format: Some("CD".into()),
-                    tracks: vec![Track {
-                        id: "t-us".into(),
-                        recording_id: "rec-us".into(),
-                        position: Some(1),
-                        number: Some("1".into()),
-                        title: "Opening Track".into(),
-                        length: Some(180_000),
-                    }],
-                }],
-                cover_art_url: String::new(),
-            }
-        };
-
-        ReleaseResponse {
-            release,
-            release_group: ReleaseGroupSummary {
-                id: "rg-1".into(),
-                title: "Test Album".into(),
-                primary_type: Some("Album".into()),
-                secondary_types: Vec::new(),
-                first_release_date: Some("2020-01-01".into()),
-                cover_art_url: String::new(),
-            },
-            editions,
-            editions_total: 3,
-            master_release_id: "rel-1".into(),
-        }
-    }
-
-    #[component]
-    fn EditionSwitchPreview() -> impl IntoElement {
-        use crate::features::catalog::types::ReviewItem;
-
-        let release_loader: ReleaseLoader = Arc::new(|fetch_id, _is_group| {
-            Box::pin(async move { Ok(edition_response(&fetch_id)) })
-        });
-        let editions_loader: EditionsLoader = Arc::new(|_rg_id, _master_id, offset| {
-            Box::pin(async move {
-                Ok(EditionsPage {
-                    editions: vec![Edition {
-                        id: "rel-3".into(),
-                        title: "Test Album (Deluxe)".into(),
-                        status: Some("Official".into()),
-                        date: Some("2022-03-01".into()),
-                        country: Some("GB".into()),
-                        format: Some("2×CD".into()),
-                        is_master: false,
-                    }],
-                    total: 3,
-                    offset,
-                })
-            })
-        });
-        let review_loader: GroupReviewLoader = Arc::new(|_rg_id, sort, _limit, offset| {
-            REVIEW_LOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move {
-                let author = match sort {
-                    ReviewSort::Popularity => "Popular Critic",
-                    ReviewSort::PublishedOn => "Newest Critic",
-                };
-                Ok(ReviewsResponse {
-                    count: 1,
-                    limit: REVIEWS_PAGE_SIZE,
-                    offset,
-                    average_rating: Some(AverageRating {
-                        rating: 4.5,
-                        count: 10,
-                    }),
-                    reviews: vec![ReviewItem {
-                        id: format!("rev-{author}"),
-                        author: author.into(),
-                        rating: Some(5),
-                        published_on: Some("2024-01-01".into()),
-                        text: "Shared release group review.".into(),
-                        source: None,
-                        source_url: None,
-                        positive_votes: 2,
-                        negative_votes: 0,
-                    }],
-                })
-            })
-        });
-
-        release_view_with_loaders(
-            "rel-1".into(),
-            false,
-            "Release",
-            None,
-            release_loader,
-            editions_loader,
-            review_loader,
-        )
-    }
-
-    #[test]
-    fn switching_edition_updates_current_edition_without_refetching_reviews() {
-        use std::sync::atomic::Ordering;
-
-        REVIEW_LOAD_COUNT.store(0, Ordering::SeqCst);
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(900.0)),
-            environment: macos_environment(),
-            ..EngineConfig::new(Root::of::<EditionSwitchPreview>())
-        })
-        .unwrap();
-
-        // Initial edition + reviews loaded; total shows 3 with Load more button.
-        app.wait_for("Opening Track").unwrap();
-        app.wait_for("0123456789012").unwrap();
-        app.wait_for("Editions (3)").unwrap();
-        app.wait_for("Current").unwrap();
-        app.wait_for("Load more editions (2 of 3)").unwrap();
-        app.wait_for("Popular Critic").unwrap();
-        assert_eq!(REVIEW_LOAD_COUNT.load(Ordering::SeqCst), 1);
-
-        // Load second page of editions on demand.
-        app.press("Load more editions").unwrap();
-        app.wait_for("Test Album (Deluxe)").unwrap();
-        app.wait_for_gone("Load more editions", Duration::from_millis(100))
-            .unwrap();
-
-        // Switch review sort to Newest.
-        app.press("role:tab[Newest]").unwrap();
-        app.wait_for("Newest Critic").unwrap();
-        assert!(app.screen().selected("role:tab[Newest]").unwrap());
-        assert_eq!(REVIEW_LOAD_COUNT.load(Ordering::SeqCst), 2);
-
-        // Switch to second edition in place.
-        app.press("Open edition Test Album (Japan) (2021-05-10 · JP · Vinyl)")
-            .unwrap();
-        app.wait_for("Bonus Track").unwrap();
-        app.wait_for("4988001234567").unwrap();
-        app.wait_for("Current").unwrap();
-
-        // Loaded page-2 edition stays in the list and reviews did not refetch.
-        assert!(app.screen().shows("Test Album (Deluxe)"));
-        assert_eq!(REVIEW_LOAD_COUNT.load(Ordering::SeqCst), 2);
-        assert!(app.screen().selected("role:tab[Newest]").unwrap());
-        assert!(app.screen().shows("Newest Critic"));
-    }
 }

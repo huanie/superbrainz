@@ -5,14 +5,9 @@
       <polygon points="264,22 466,134 466,378 264,490"/>
     </clipPath>
 
-    <!-- Subtle drop shadow matching original MusicBrainz style -->
-    <filter id="soft-shadow" x="-10%" y="-10%" width="120%" height="125%">
-      <feDropShadow dx="0" dy="6" stdDeviation="2" flood-color="#9A3B12" flood-opacity="0.32"/>
-    </filter>
-
     <!-- Symmetrical right-half brain circuit pattern -->
     <g id="brain-half" clip-path="url(#right-hex-clip)">
-      <g filter="url(#soft-shadow)">
+      <g>
         <!-- Branch paths -->
         <g fill="none" stroke="#FFFCE0" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
           <!-- Top branch -->

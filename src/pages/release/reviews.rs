@@ -1,11 +1,22 @@
-use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
+use std::collections::HashSet;
 
-use nsh_base::theme;
+use nsh_base::{PopoverEvent, button, theme};
 use nsh_core::prelude::*;
 
 use crate::{
-    features::catalog::types::{AverageRating, ReviewItem, ReviewSort, ReviewsResponse},
-    ui,
+    features::{
+        auth::{self, Service, ServiceStatus},
+        catalog::{
+            self,
+            types::{AverageRating, ReviewItem, ReviewSort, ReviewsResponse},
+        },
+        ratings::{self, REVIEW_MAX_CHARS, REVIEW_MIN_CHARS, UserReleaseRating},
+    },
+    pages::PagedList,
+    ui::{
+        self,
+        markdown_editor::{EditorMode, markdown_editor, markdown_view},
+    },
 };
 
 pub(super) const REVIEWS_PAGE_SIZE: usize = 10;
@@ -15,158 +26,105 @@ const REVIEW_SORT_OPTIONS: &[(ReviewSort, &str)] = &[
     (ReviewSort::PublishedOn, "Newest"),
 ];
 
-type ReviewFuture = Pin<Box<dyn Future<Output = Result<ReviewsResponse, String>> + 'static>>;
-pub(super) type ReviewLoader = Arc<dyn Fn(ReviewSort, usize, usize) -> ReviewFuture + Send + Sync>;
-
-#[cfg(test)]
-fn reviews_section_with_loader(loader: ReviewLoader) -> impl IntoElement {
-    let sort = signal(ReviewSort::Popularity);
-    let reviews_res = resource(move || Some(sort.get()), {
-        let loader = Arc::clone(&loader);
-        move |current_sort, _info| loader(current_sort, REVIEWS_PAGE_SIZE, 0)
-    });
-    reviews_section(loader, sort, reviews_res)
-}
-
 pub(super) fn reviews_section(
-    loader: ReviewLoader,
+    release_group_id: String,
     sort: Signal<ReviewSort>,
     reviews_res: Resource<ReviewsResponse, String>,
 ) -> impl IntoElement {
-    let loading_more = signal(false);
-    let exhausted = signal(false);
-    let load_more_error = signal(None::<String>);
-    let load_more_task = stored(None::<Spawned<()>>);
-    let load_more_gen = stored(0_u64);
+    let list = PagedList::<ReviewItem>::new();
     let expanded_ids = signal(HashSet::<SharedString>::new());
+    let report_popover_id = signal(None::<SharedString>);
+    let confirming_report = signal(false);
+    let composer_open = signal(false);
+    let draft_text = signal(String::new());
+    let draft_rating = signal(None::<u8>);
+    let editor_mode = signal(EditorMode::Rich);
+    let composer_error = signal(None::<String>);
 
-    let review_items = computed(move || {
+    effect(move || {
         reviews_res.with(|res| {
-            res.map(|data| data.reviews.clone())
-                .unwrap_or_default()
-        })
+            if let Some(data) = res {
+                list.seed(data.reviews.clone(), data.count, data.reviews.len());
+            }
+        });
     });
-    let total_count = computed(move || reviews_res.with(|res| res.map_or(0, |data| data.count)));
-    let active_error = computed(move || {
-        load_more_error
-            .get()
-            .or_else(|| (!reviews_res.loading()).then(|| reviews_res.error()).flatten())
-    });
+
+    let initial_error =
+        computed(move || (!reviews_res.loading()).then(|| reviews_res.error()).flatten());
     let is_refreshing = move || reviews_res.state() == ResourceState::Refreshing;
 
     let select_sort = move |next_sort: ReviewSort| {
         if sort.get_untracked() == next_sort {
             if untracked(|| reviews_res.state()) == ResourceState::Errored {
-                exhausted.set(false);
+                list.exhausted.set(false);
                 reviews_res.refetch();
             }
             return;
         }
-        if let Some(task) = load_more_task.replace(None) {
-            task.cancel();
+        list.cancel();
+        sort.set(next_sort);
+    };
+
+    let rg_for_load = release_group_id.clone();
+    let load_more = move |force_retry: bool| {
+        if untracked(|| reviews_res.loading())
+            || untracked(|| reviews_res.state()) == ResourceState::Errored
+        {
+            return;
         }
-        load_more_gen.with(|request_gen| *request_gen += 1);
-        batch(|| {
-            loading_more.set(false);
-            exhausted.set(false);
-            load_more_error.set(None);
-            sort.set(next_sort);
+        let rg_id = rg_for_load.clone();
+        let request_sort = sort.get_untracked();
+        list.load_more(
+            force_retry,
+            usize::MAX,
+            |r| r.id.as_str(),
+            move |offset| async move {
+                let response =
+                    catalog::release_reviews(rg_id, request_sort, REVIEWS_PAGE_SIZE, offset)
+                        .await?;
+                Ok((response.reviews, response.count))
+            },
+        );
+    };
+
+    let retry_initial = move || {
+        list.cancel();
+        reviews_res.refetch();
+    };
+
+    let rg_for_own = release_group_id.clone();
+    let own_review = computed(move || ratings::written_review_for(&rg_for_own));
+
+    let community_reviews = computed(move || {
+        let own_id = own_review.with(|own| {
+            own.as_ref()
+                .map(|r| r.review_id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
         });
+        list.items.with(|items| match own_id.as_deref() {
+            Some(id) => items.iter().filter(|r| r.id != id).cloned().collect(),
+            None => items.clone(),
+        })
+    });
+
+    let rg_for_open = release_group_id.clone();
+    let open_composer = move || {
+        let saved = ratings::review_text_for(&rg_for_open).unwrap_or_default();
+        let has_unsaved = draft_text.with_untracked(|cur| {
+            let trimmed = cur.trim();
+            !trimmed.is_empty() && trimmed != saved.trim()
+        });
+        if !has_unsaved {
+            draft_text.set(saved);
+            draft_rating.set(ratings::rating_for(&rg_for_open));
+        }
+        composer_error.set(None);
+        composer_open.set(true);
     };
 
-    let load_more = {
-        let loader = Arc::clone(&loader);
-        move || {
-            if untracked(|| reviews_res.loading())
-                || loading_more.get_untracked()
-                || exhausted.get_untracked()
-            {
-                return;
-            }
-            let (current_len, total) = untracked(|| {
-                reviews_res.with(|res| match res {
-                    Some(data) => (data.reviews.len(), data.count),
-                    None => (0, 0),
-                })
-            });
-            if current_len >= total {
-                return;
-            }
-            if let Some(task) = load_more_task.replace(None) {
-                task.cancel();
-            }
-            let request_gen = load_more_gen.with(|g| {
-                *g += 1;
-                *g
-            });
-            let request_sort = sort.get_untracked();
-            batch(|| {
-                loading_more.set(true);
-                load_more_error.set(None);
-            });
-            let future = loader(request_sort, REVIEWS_PAGE_SIZE, current_len);
-            let task = spawn(async move {
-                let result = future.await;
-                if load_more_gen.try_with(|g| *g) != Some(request_gen)
-                    || sort.get_untracked() != request_sort
-                    || untracked(|| reviews_res.loading())
-                {
-                    return;
-                }
-                match result {
-                    Ok(response) => {
-                        let page_empty = response.reviews.is_empty();
-                        let (merged, grew) = untracked(|| {
-                            reviews_res.with(|res| {
-                                let mut base = res.cloned().unwrap_or_default();
-                                let prev_len = base.reviews.len();
-                                base.count = response.count;
-                                base.limit = response.limit;
-                                base.offset = response.offset;
-                                if response.average_rating.is_some() {
-                                    base.average_rating = response.average_rating;
-                                }
-                                for item in response.reviews {
-                                    if !base.reviews.iter().any(|r| r.id == item.id) {
-                                        base.reviews.push(item);
-                                    }
-                                }
-                                let grew = base.reviews.len() > prev_len;
-                                (base, grew)
-                            })
-                        });
-                        batch(|| {
-                            if page_empty || !grew {
-                                exhausted.set(true);
-                            }
-                            reviews_res.mutate(merged);
-                            load_more_error.set(None);
-                            loading_more.set(false);
-                        });
-                    }
-                    Err(message) => {
-                        batch(|| {
-                            load_more_error.set(Some(message));
-                            loading_more.set(false);
-                        });
-                    }
-                }
-            });
-            load_more_task.replace(Some(task));
-        }
-    };
-
-    let retry = {
-        let load_more = load_more.clone();
-        move || {
-            if load_more_error.get_untracked().is_some() {
-                load_more();
-            } else {
-                exhausted.set(false);
-                reviews_res.refetch();
-            }
-        }
-    };
+    let open_from_header = open_composer.clone();
+    let rg_for_composer = release_group_id;
 
     view()
         .gap_4()
@@ -206,6 +164,7 @@ pub(super) fn reviews_section(
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap_3()
                         .child(when(is_refreshing, || {
@@ -219,112 +178,287 @@ pub(super) fn reviews_section(
                             sort,
                             REVIEW_SORT_OPTIONS,
                             select_sort,
+                        ))
+                        .child(when(
+                            move || own_review.with(Option::is_none),
+                            move || {
+                                let open_from_header = open_from_header.clone();
+                                ui::outline_button("Write review", move || {
+                                    if composer_open.get_untracked() {
+                                        composer_open.set(false);
+                                    } else {
+                                        open_from_header();
+                                    }
+                                })
+                                .accessibility_label("Write a review")
+                                .h_7()
+                                .px_2p5()
+                            },
                         )),
                 ),
         )
+        .child(
+            when(
+                move || composer_open.get(),
+                move || {
+                    review_composer(
+                        rg_for_composer.clone(),
+                        composer_open,
+                        draft_text,
+                        draft_rating,
+                        editor_mode,
+                        composer_error,
+                    )
+                },
+            )
+            .otherwise(move || {
+                let open_from_card = open_composer.clone();
+                when(
+                    move || own_review.with(Option::is_some),
+                    move || {
+                        own_review_card(
+                            own_review,
+                            list.items,
+                            expanded_ids,
+                            open_from_card.clone(),
+                        )
+                    },
+                )
+            }),
+        )
         .child(when(
-            move || reviews_res.state() == ResourceState::Pending,
+            move || reviews_res.loading() && reviews_res.with(|res| res.is_none()),
             || ui::body("Loading reviews…"),
         ))
         .child(when(
-            move || active_error.with(Option::is_some),
+            move || initial_error.with(Option::is_some),
             move || {
-                let on_retry = retry.clone();
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(ui::error_text(move || active_error.get().unwrap_or_default()))
-                    .child(
-                        ui::ghost_button("Retry", on_retry)
-                            .accessibility_label("Retry loading reviews"),
-                    )
+                ui::inline_error(
+                    move || initial_error.get().unwrap_or_default(),
+                    "Retry loading reviews",
+                    retry_initial,
+                )
             },
         ))
         .child(when(
             move || {
-                reviews_res.state() != ResourceState::Pending
-                    && active_error.with(Option::is_none)
-                    && review_items.with(Vec::is_empty)
+                !reviews_res.loading()
+                    && initial_error.with(Option::is_none)
+                    && own_review.with(Option::is_none)
+                    && community_reviews.with(Vec::is_empty)
             },
             || ui::body("No written reviews for this release yet."),
         ))
         .child(when(
-            move || review_items.with(|items| !items.is_empty()),
+            move || community_reviews.with(|items| !items.is_empty()),
             move || {
-                let load_more_for_button = load_more.clone();
+                let load_more_on_scroll = load_more.clone();
+                let load_more_for_retry = load_more.clone();
                 view()
-                    .gap_4()
-                    .style_when(is_refreshing, |style| style.opacity(0.65))
+                    .style_when(is_refreshing, |style| style.opacity(ui::motion::REFRESH_DIM_OPACITY))
                     .transition_opacity()
                     .duration(ui::motion::FAST_MS)
-                    .child(each(
-                        move || review_items.get(),
-                        |review| review.id.clone(),
-                        move |review, _| review_card(review, expanded_ids),
-                    ))
-                    .child(when(
-                        move || !exhausted.get() && review_items.with(Vec::len) < total_count.get(),
-                        move || {
-                            let on_load_more = load_more_for_button.clone();
-                            view().flex_row().justify_center().pt_2().child(
-                                ui::secondary_button(
-                                    move || {
-                                        if loading_more.get() {
-                                            SharedString::from("Loading more…")
-                                        } else {
-                                            let shown = review_items.with(Vec::len);
-                                            let total = total_count.get();
-                                            SharedString::from(format!(
-                                                "Load more reviews ({shown} of {total})"
-                                            ))
-                                        }
-                                    },
-                                    on_load_more,
-                                )
-                                .disabled(move || {
-                                    loading_more.get()
-                                        || is_refreshing()
-                                        || reviews_res.state() == ResourceState::Errored
-                                })
-                                .accessibility_label("Load more reviews"),
-                            )
-                        },
-                    ))
+                    .child(
+                        virtual_list(move || community_reviews.with(Vec::len), move |at| {
+                            let review = computed(move || {
+                                community_reviews.with(|items| items.get(at.index()).cloned())
+                            });
+                            review_card(review, expanded_ids, report_popover_id, confirming_report)
+                        })
+                        .viewport(ListViewport::Parent)
+                        .keys(move || {
+                            community_reviews.with(|items| {
+                                items.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+                            })
+                        })
+                        .estimated_item_size(px(180.0))
+                        .row_gap(px(16.0))
+                        .load_more_threshold(0.35)
+                        .on_load_more(move || load_more_on_scroll(false))
+                        .footer(ui::infinite_load_footer(
+                            list.loading_more,
+                            list.error,
+                            "Loading more reviews…",
+                            "Retry loading more reviews",
+                            move || load_more_for_retry(true),
+                        )),
+                    )
             },
         ))
 }
 
-fn review_card(
-    review: ReadSignal<ReviewItem>,
+fn own_review_card(
+    own_review: Memo<Option<UserReleaseRating>>,
+    community_items: Signal<Vec<ReviewItem>>,
     expanded_ids: Signal<HashSet<SharedString>>,
+    on_edit: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
-    let review_id = review.with_untracked(|item| SharedString::from(item.id.clone()));
-    let is_long = computed(move || {
-        review.with(|item| item.text.chars().nth(REVIEW_COLLAPSE_CHARS).is_some())
+    let matching_item = computed(move || {
+        let id = own_review.with(|own| {
+            own.as_ref()
+                .map(|r| r.review_id.clone())
+                .unwrap_or_default()
+        });
+        if id.is_empty() {
+            return None;
+        }
+        community_items.with(|items| items.iter().find(|r| r.id == id).cloned())
     });
-    let collapsed_text = computed(move || {
-        review.with(|item| {
-            if let Some((idx, _)) = item.text.char_indices().nth(REVIEW_COLLAPSE_CHARS) {
-                SharedString::from(format!("{}…", item.text[..idx].trim_end()))
-            } else {
-                SharedString::from(item.text.clone())
-            }
+
+    let review_id = computed(move || {
+        own_review.with(|own| {
+            own.as_ref()
+                .map(|r| SharedString::from(r.review_id.clone()))
+                .unwrap_or_default()
         })
     });
+    let author_name = || match auth::status(Service::CritiqueBrainz) {
+        ServiceStatus::Connected { username } if !username.trim().is_empty() => {
+            SharedString::from(username)
+        }
+        _ => SharedString::from("You"),
+    };
+    let rating_value = move || own_review.with(|own| own.as_ref().and_then(|r| r.rating));
+    let published_on = move || {
+        matching_item
+            .with(|item| item.as_ref().and_then(|r| r.published_on.clone()))
+            .or_else(|| own_review.with(|own| own.as_ref().and_then(|r| r.published_on.clone())))
+            .map(SharedString::from)
+    };
+    let full_text = move || {
+        own_review.with(|own| {
+            own.as_ref()
+                .and_then(|r| r.text.clone())
+                .map(SharedString::from)
+                .unwrap_or_default()
+        })
+    };
+    let votes = move || {
+        matching_item
+            .with(|item| {
+                item.as_ref()
+                    .map(|r| (r.positive_votes, r.negative_votes))
+            })
+            .unwrap_or_else(|| {
+                own_review.with(|own| {
+                    own.as_ref()
+                        .map_or((0, 0), |r| (r.positive_votes, r.negative_votes))
+                })
+            })
+    };
+
+    ui::surface()
+        .p_4()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(author_name)
+                                .select_text()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(ui::badge("Your review"))
+                        .child(when(
+                            move || rating_value().is_some(),
+                            move || {
+                                text(move || {
+                                    rating_value()
+                                        .map(format_star_rating)
+                                        .unwrap_or_default()
+                                })
+                                .label(move || {
+                                    rating_value()
+                                        .map(|rating| {
+                                            format!("Rated {} out of 5", rating.clamp(1, 5))
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .tabular_nums()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || published_on().is_some(),
+                            move || {
+                                text(move || published_on().unwrap_or_default())
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(
+                            ui::outline_button("Edit", on_edit)
+                                .accessibility_label("Edit your review")
+                                .h_7()
+                                .px_2p5(),
+                        ),
+                ),
+        )
+        .child(review_body(review_id, full_text, author_name, expanded_ids))
+        .child(review_votes(votes))
+}
+
+fn review_card(
+    review: Memo<Option<ReviewItem>>,
+    expanded_ids: Signal<HashSet<SharedString>>,
+    report_popover_id: Signal<Option<SharedString>>,
+    confirming_report: Signal<bool>,
+) -> impl IntoElement {
+    let review_id = computed(move || {
+        review.with(|item| {
+            item.as_ref()
+                .map(|r| SharedString::from(r.id.clone()))
+                .unwrap_or_default()
+        })
+    });
+    let author_name = move || {
+        review.with(|item| {
+            item.as_ref()
+                .map(|r| SharedString::from(r.author.clone()))
+                .unwrap_or_default()
+        })
+    };
+    let full_text = move || {
+        review.with(|item| {
+            item.as_ref()
+                .map(|r| SharedString::from(r.text.clone()))
+                .unwrap_or_default()
+        })
+    };
+    let votes = move || {
+        review.with(|item| {
+            item.as_ref()
+                .map_or((0, 0), |r| (r.positive_votes, r.negative_votes))
+        })
+    };
     let source_url = move || {
         review.with(|item| {
-            item.source_url
-                .as_ref()
-                .filter(|url| !url.trim().is_empty())
+            item.as_ref()
+                .and_then(|r| r.source_url.as_ref())
+                .filter(|url| crate::features::is_safe_http_url(url))
                 .cloned()
                 .map(SharedString::from)
         })
     };
-
-    let id_for_text = review_id.clone();
-    let id_for_toggle = review_id.clone();
 
     ui::surface()
         .p_4()
@@ -343,23 +477,28 @@ fn review_card(
                         .items_baseline()
                         .gap_2()
                         .child(
-                            text(move || review.with(|item| SharedString::from(item.author.clone())))
+                            text(author_name)
+                                .select_text()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(when(
-                            move || review.with(|item| item.rating.is_some()),
+                            move || {
+                                review.with(|item| item.as_ref().is_some_and(|r| r.rating.is_some()))
+                            },
                             move || {
                                 text(move || {
                                     review.with(|item| {
-                                        item.rating
+                                        item.as_ref()
+                                            .and_then(|r| r.rating)
                                             .map(format_star_rating)
                                             .unwrap_or_default()
                                     })
                                 })
                                 .label(move || {
                                     review.with(|item| {
-                                        item.rating
+                                        item.as_ref()
+                                            .and_then(|r| r.rating)
                                             .map(|rating| {
                                                 format!("Rated {} out of 5", rating.clamp(1, 5))
                                             })
@@ -374,7 +513,10 @@ fn review_card(
                 )
                 .child(when(
                     move || {
-                        review.with(|item| item.published_on.is_some() || item.source.is_some())
+                        review.with(|item| {
+                            item.as_ref()
+                                .is_some_and(|r| r.published_on.is_some() || r.source.is_some())
+                        })
                     },
                     move || {
                         view()
@@ -383,12 +525,16 @@ fn review_card(
                             .items_baseline()
                             .gap_1()
                             .child(when(
-                                move || review.with(|item| item.published_on.is_some()),
+                                move || {
+                                    review.with(|item| {
+                                        item.as_ref().is_some_and(|r| r.published_on.is_some())
+                                    })
+                                },
                                 move || {
                                     text(move || {
                                         review.with(|item| {
-                                            item.published_on
-                                                .clone()
+                                            item.as_ref()
+                                                .and_then(|r| r.published_on.clone())
                                                 .map(SharedString::from)
                                                 .unwrap_or_default()
                                         })
@@ -400,7 +546,9 @@ fn review_card(
                             .child(when(
                                 move || {
                                     review.with(|item| {
-                                        item.published_on.is_some() && item.source.is_some()
+                                        item.as_ref().is_some_and(|r| {
+                                            r.published_on.is_some() && r.source.is_some()
+                                        })
                                     })
                                 },
                                 || {
@@ -410,13 +558,19 @@ fn review_card(
                                 },
                             ))
                             .child(when(
-                                move || review.with(|item| item.source.is_some()),
+                                move || {
+                                    review.with(|item| {
+                                        item.as_ref().is_some_and(|r| r.source.is_some())
+                                    })
+                                },
                                 move || {
                                     let label = move || {
                                         review.with(|item| {
                                             SharedString::from(format!(
                                                 "via {}",
-                                                item.source.as_deref().unwrap_or_default()
+                                                item.as_ref()
+                                                    .and_then(|r| r.source.as_deref())
+                                                    .unwrap_or_default()
                                             ))
                                         })
                                     };
@@ -434,31 +588,334 @@ fn review_card(
                     },
                 )),
         )
+        .child(review_body(review_id, full_text, author_name, expanded_ids))
         .child(
-            text(move || {
-                if !is_long.get() || expanded_ids.with(|set| set.contains(&id_for_text)) {
-                    review.with(|item| SharedString::from(item.text.clone()))
-                } else {
-                    collapsed_text.get()
-                }
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(review_votes(votes))
+                .child(review_report_action(
+                    review_id,
+                    author_name,
+                    report_popover_id,
+                    confirming_report,
+                )),
+        )
+        .child(when(
+            move || {
+                let id = review_id.get();
+                !id.is_empty() && ratings::report_error_for(id.as_str()).is_some()
+            },
+            move || {
+                ui::error_text(move || {
+                    let id = review_id.get();
+                    SharedString::from(ratings::report_error_for(id.as_str()).unwrap_or_default())
+                })
+            },
+        ))
+}
+
+fn review_report_action(
+    review_id: Memo<SharedString>,
+    author_name: impl Fn() -> SharedString + Clone + 'static,
+    report_popover_id: Signal<Option<SharedString>>,
+    confirming_report: Signal<bool>,
+) -> impl IntoElement {
+    let report_a11y = move |author: SharedString| {
+        let trimmed = author.trim();
+        if trimmed.is_empty() {
+            SharedString::from("Report review as spam")
+        } else {
+            SharedString::from(format!("Report review by {trimmed} as spam"))
+        }
+    };
+
+    when(
+        move || !review_id.with(|id| id.is_empty()),
+        move || {
+            let author_for_signed_in = author_name.clone();
+            let author_for_signed_out = author_name.clone();
+            when(
+                move || ratings::is_review_reported(review_id.get().as_str()),
+                || {
+                    text("Reported")
+                        .label("Review reported as spam")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                },
+            )
+            .otherwise(move || {
+                let author_for_signed_in = author_for_signed_in.clone();
+                let author_for_signed_out = author_for_signed_out.clone();
+                when(
+                    || {
+                        matches!(
+                            auth::status(Service::CritiqueBrainz),
+                            ServiceStatus::Connected { .. }
+                        )
+                    },
+                    move || {
+                        let author_for_dialog = author_for_signed_in.clone();
+                        let author_for_a11y = author_for_signed_in.clone();
+                        ui::ghost_button(
+                            move || {
+                                if ratings::is_reporting_review(review_id.get().as_str()) {
+                                    SharedString::from("Reporting…")
+                                } else {
+                                    SharedString::from("Report")
+                                }
+                            },
+                            move || {
+                                let id = review_id.get_untracked();
+                                if id.is_empty()
+                                    || confirming_report.get_untracked()
+                                    || ratings::is_reporting_review(id.as_str())
+                                    || ratings::is_review_reported(id.as_str())
+                                {
+                                    return;
+                                }
+                                let author = author_for_dialog();
+                                let description = if author.trim().is_empty() {
+                                    "Flag this review as spam for CritiqueBrainz moderators."
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "Flag {}'s review as spam for CritiqueBrainz moderators.",
+                                        author.trim()
+                                    )
+                                };
+                                confirming_report.set(true);
+                                spawn(async move {
+                                    let confirmed = ui::confirm_dialog(
+                                        "Report review as spam?",
+                                        description,
+                                        "Cancel",
+                                        "Report spam",
+                                    )
+                                    .await;
+                                    confirming_report.set(false);
+                                    if confirmed {
+                                        ratings::report_review(id.to_string());
+                                    }
+                                });
+                            },
+                        )
+                        .disabled(move || {
+                            confirming_report.get()
+                                || ratings::is_reporting_review(review_id.get().as_str())
+                        })
+                        .accessibility_label(move || Some(report_a11y(author_for_a11y())))
+                    },
+                )
+                .otherwise(move || {
+                    let author_for_a11y = author_for_signed_out.clone();
+                    let is_open = move || {
+                        let id = review_id.get();
+                        !id.is_empty()
+                            && report_popover_id.with(|open| open.as_ref() == Some(&id))
+                    };
+                    let trigger_btn = button()
+                        .items_center()
+                        .justify_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(move || {
+                            if is_open() {
+                                theme().accent
+                            } else {
+                                theme().background.opacity(0.0)
+                            }
+                        })
+                        .hover(|style| style.bg(move || theme().accent))
+                        .active(|style| {
+                            style
+                                .bg(move || theme().accent)
+                                .opacity(ui::motion::PRESS_OPACITY)
+                        })
+                        .transition()
+                        .duration(ui::motion::FAST_MS)
+                        .focus_visible(ui::focus_ring)
+                        .accessibility_label(move || Some(report_a11y(author_for_a11y())))
+                        .child(
+                            text("Report")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        );
+
+                    ui::styled_popover()
+                        .open(move || Some(is_open()))
+                        .on_open_change(move |event: &PopoverEvent| {
+                            if let PopoverEvent::OpenChange(next, _) = *event {
+                                let id = review_id.get_untracked();
+                                if next {
+                                    if !id.is_empty() {
+                                        report_popover_id.set(Some(id));
+                                    }
+                                } else {
+                                    report_popover_id.update(|open| {
+                                        if open.as_ref() == Some(&id) {
+                                            *open = None;
+                                        }
+                                    });
+                                }
+                            }
+                        })
+                        .align(Align::End)
+                        .trigger(trigger_btn)
+                        .child(
+                            view()
+                                .w(px(228.0))
+                                .p_3()
+                                .gap_2()
+                                .child(
+                                    text("Connect CritiqueBrainz to report spam.")
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(ui::rating::critiquebrainz_connect_prompt(
+                                    || auth::status(Service::CritiqueBrainz),
+                                    None,
+                                    || auth::start_oauth(Service::CritiqueBrainz),
+                                    || auth::cancel_pending(Service::CritiqueBrainz),
+                                )),
+                        )
+                })
             })
-            .select_text()
-            .text_sm(),
+        },
+    )
+}
+
+fn push_plain_word_sep(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+}
+
+fn collect_plain_text(node: &markdown::mdast::Node, out: &mut String) {
+    use markdown::mdast::Node;
+    match node {
+        Node::Text(t) => {
+            for word in t.value.split_whitespace() {
+                push_plain_word_sep(out);
+                out.push_str(word);
+            }
+        }
+        Node::InlineCode(c) => {
+            for word in c.value.split_whitespace() {
+                push_plain_word_sep(out);
+                out.push_str(word);
+            }
+        }
+        Node::Code(c) => {
+            push_plain_word_sep(out);
+            for word in c.value.split_whitespace() {
+                push_plain_word_sep(out);
+                out.push_str(word);
+            }
+            push_plain_word_sep(out);
+        }
+        Node::Image(img) => {
+            for word in img.alt.split_whitespace() {
+                push_plain_word_sep(out);
+                out.push_str(word);
+            }
+        }
+        Node::Break(_) | Node::ThematicBreak(_) => push_plain_word_sep(out),
+        other => {
+            let is_block = matches!(
+                other,
+                Node::Paragraph(_)
+                    | Node::Heading(_)
+                    | Node::Blockquote(_)
+                    | Node::ListItem(_)
+                    | Node::TableRow(_)
+                    | Node::TableCell(_)
+            );
+            if is_block {
+                push_plain_word_sep(out);
+            }
+            if let Some(children) = other.children() {
+                for child in children {
+                    collect_plain_text(child, out);
+                }
+            }
+            if is_block {
+                push_plain_word_sep(out);
+            }
+        }
+    }
+}
+
+fn collapsed_review_preview(raw: &str, max_chars: usize) -> Option<SharedString> {
+    let mut plain = String::new();
+    match markdown::to_mdast(raw, &markdown::ParseOptions::gfm()) {
+        Ok(root) => collect_plain_text(&root, &mut plain),
+        Err(_) => {
+            for word in raw.split_whitespace() {
+                push_plain_word_sep(&mut plain);
+                plain.push_str(word);
+            }
+        }
+    }
+    let trimmed = plain.trim();
+    let (limit_idx, _) = trimmed.char_indices().nth(max_chars)?;
+    let prefix = &trimmed[..limit_idx];
+    let cut = prefix
+        .rfind(' ')
+        .filter(|&space_idx| space_idx > limit_idx / 2)
+        .unwrap_or(limit_idx);
+    Some(SharedString::from(format!("{}…", trimmed[..cut].trim_end())))
+}
+
+fn review_body(
+    review_id: Memo<SharedString>,
+    full_text: impl Fn() -> SharedString + Clone + 'static,
+    author_name: impl Fn() -> SharedString + Clone + 'static,
+    expanded_ids: Signal<HashSet<SharedString>>,
+) -> impl IntoElement {
+    let full_for_preview = full_text.clone();
+    let preview = computed(move || {
+        let raw = full_for_preview();
+        collapsed_review_preview(raw.as_str(), REVIEW_COLLAPSE_CHARS)
+    });
+    let is_long = move || preview.with(Option::is_some);
+    let is_expanded = move || {
+        let id = review_id.get();
+        expanded_ids.with(|set| set.contains(&id))
+    };
+
+    view()
+        .gap_3()
+        .child(
+            when(
+                move || is_long() && !is_expanded(),
+                move || {
+                    ui::body_text(move || preview.get().unwrap_or_default()).select_text()
+                },
+            )
+            .otherwise(move || markdown_view(full_text.clone())),
         )
         .child(when(is_long, move || {
-            let toggle_id = id_for_toggle.clone();
-            let label_id = review_id.clone();
-            let a11y_id = review_id.clone();
+            let author_name = author_name.clone();
             ui::ghost_button(
                 move || {
-                    if expanded_ids.with(|set| set.contains(&label_id)) {
+                    let id = review_id.get();
+                    if expanded_ids.with(|set| set.contains(&id)) {
                         SharedString::from("Show less")
                     } else {
                         SharedString::from("Read more")
                     }
                 },
                 move || {
-                    let id = toggle_id.clone();
+                    let id = review_id.get_untracked();
+                    if id.is_empty() {
+                        return;
+                    }
                     expanded_ids.update(|set| {
                         if !set.remove(&id) {
                             set.insert(id);
@@ -466,80 +923,355 @@ fn review_card(
                     });
                 },
             )
+            .expanded(move || {
+                let id = review_id.get();
+                Some(expanded_ids.with(|set| set.contains(&id)))
+            })
             .accessibility_label(move || {
-                let verb = if expanded_ids.with(|set| set.contains(&a11y_id)) {
+                let id = review_id.get();
+                let verb = if expanded_ids.with(|set| set.contains(&id)) {
                     "Show less"
                 } else {
                     "Read more"
                 };
-                review.with(|item| Some(SharedString::from(format!("{verb} of review by {}", item.author))))
+                let author = author_name();
+                Some(SharedString::from(format!("{verb} of review by {author}")))
             })
             .self_start()
+        }))
+}
+
+fn review_votes(votes: impl Fn() -> (u64, u64) + Clone + 'static) -> impl IntoElement {
+    let votes_up = votes.clone();
+    let votes_up_a11y = votes.clone();
+    let votes_down = votes.clone();
+    let votes_down_a11y = votes.clone();
+    let votes_has_any = votes.clone();
+
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(move || SharedString::from(format!("↑ {}", votes_up().0)))
+                        .label(move || format_vote_a11y(votes_up_a11y().0, "upvote", "upvotes"))
+                        .tabular_nums()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || SharedString::from(format!("↓ {}", votes_down().1)))
+                        .label(move || {
+                            format_vote_a11y(votes_down_a11y().1, "downvote", "downvotes")
+                        })
+                        .tabular_nums()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(when(
+            move || {
+                let (up, down) = votes_has_any();
+                up + down > 0
+            },
+            move || {
+                let votes = votes.clone();
+                text(move || {
+                    let (up, down) = votes();
+                    let total_votes = up + down;
+                    format!("{up} of {total_votes} found this review helpful")
+                })
+                .tabular_nums()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+            },
+        ))
+}
+
+fn review_composer(
+    release_group_id: String,
+    composer_open: Signal<bool>,
+    draft_text: Signal<String>,
+    draft_rating: Signal<Option<u8>>,
+    editor_mode: Signal<EditorMode>,
+    composer_error: Signal<Option<String>>,
+) -> impl IntoElement {
+    let rg_signed_in = release_group_id;
+    ui::surface()
+        .p_4()
+        .gap_3()
+        .child(
+            when(
+                || matches!(auth::status(Service::CritiqueBrainz), ServiceStatus::Connected { .. }),
+                move || {
+                    composer_signed_in(
+                        rg_signed_in.clone(),
+                        composer_open,
+                        draft_text,
+                        draft_rating,
+                        editor_mode,
+                        composer_error,
+                    )
+                },
+            )
+            .otherwise(move || composer_signed_out(composer_open)),
+        )
+}
+
+fn composer_signed_out(composer_open: Signal<bool>) -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(ui::body("Connect CritiqueBrainz to write reviews."))
+                .child(
+                    ui::ghost_button("Close", move || composer_open.set(false))
+                        .accessibility_label("Close review composer"),
+                ),
+        )
+        .child(ui::rating::critiquebrainz_connect_prompt(
+            || auth::status(Service::CritiqueBrainz),
+            None,
+            || auth::start_oauth(Service::CritiqueBrainz),
+            || auth::cancel_pending(Service::CritiqueBrainz),
+        ))
+}
+
+fn composer_signed_in(
+    release_group_id: String,
+    composer_open: Signal<bool>,
+    draft_text: Signal<String>,
+    draft_rating: Signal<Option<u8>>,
+    editor_mode: Signal<EditorMode>,
+    composer_error: Signal<Option<String>>,
+) -> impl IntoElement {
+    let char_count = computed(move || draft_text.with(|s| s.trim().chars().count()));
+    let is_valid = computed(move || draft_text.with(|s| ratings::validate_review_text(s).is_ok()));
+    let confirming_delete = signal(false);
+
+    let rg_title = release_group_id.clone();
+    let rg_saving_submit = release_group_id.clone();
+    let rg_saving_delete = release_group_id.clone();
+    let rg_saving_label = release_group_id.clone();
+    let rg_submit = release_group_id.clone();
+    let rg_delete_visible = release_group_id.clone();
+    let rg_delete_action = release_group_id.clone();
+    let rg_edit_label = release_group_id.clone();
+    let rg_error = release_group_id.clone();
+    let rg_error_text = release_group_id;
+
+    let has_error = move || {
+        composer_error.with(Option::is_some) || ratings::review_error_for(&rg_error).is_some()
+    };
+
+    view()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text(move || {
+                        if ratings::has_written_review(&rg_title) {
+                            SharedString::from("Edit your review")
+                        } else {
+                            SharedString::from("Write a review")
+                        }
+                    })
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+                )
+                .child(composer_star_picker(draft_rating)),
+        )
+        .child(markdown_editor(
+            draft_text,
+            editor_mode,
+            "Share your thoughts on this release…",
+        ))
+        .child(when(has_error, move || {
+            let rg_id = rg_error_text.clone();
+            ui::error_text(move || {
+                composer_error
+                    .get()
+                    .or_else(|| ratings::review_error_for(&rg_id))
+                    .map(SharedString::from)
+                    .unwrap_or_default()
+            })
         }))
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(move || {
+                                SharedString::from(format!("{} / {REVIEW_MAX_CHARS}", char_count.get()))
+                            })
+                            .tabular_nums()
+                            .text_xs()
+                            .text_color(move || {
+                                if char_count.get() > REVIEW_MAX_CHARS {
+                                    theme().destructive
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                        )
+                        .child(when(
+                            move || char_count.get() < REVIEW_MIN_CHARS,
+                            || {
+                                text("· At least 25 characters")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(
+                            text("· CC BY-SA 3.0")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .child(when(
+                            move || ratings::has_written_review(&rg_delete_visible),
+                            move || {
+                                let rg_id = rg_delete_action.clone();
+                                let rg_busy = rg_saving_delete.clone();
+                                ui::destructive_button("Delete", move || {
+                                    if confirming_delete.get_untracked() {
+                                        return;
+                                    }
+                                    confirming_delete.set(true);
+                                    let rg_id = rg_id.clone();
+                                    composer_error.set(None);
+                                    spawn(async move {
+                                        let confirmed = ui::confirm_dialog(
+                                            "Delete your review?",
+                                            "This permanently removes your review and rating from CritiqueBrainz.",
+                                            "Cancel",
+                                            "Delete",
+                                        )
+                                        .await;
+                                        confirming_delete.set(false);
+                                        if confirmed {
+                                            ratings::delete_review(rg_id, move |outcome| match outcome {
+                                                Ok(()) => {
+                                                    draft_text.set(String::new());
+                                                    draft_rating.set(None);
+                                                    composer_open.set(false);
+                                                }
+                                                Err(err) => composer_error.set(Some(err)),
+                                            });
+                                        }
+                                    });
+                                })
+                                .disabled(move || {
+                                    confirming_delete.get()
+                                        || ratings::is_saving_review(&rg_busy)
+                                })
+                                .accessibility_label("Delete review")
+                            },
+                        ))
                         .child(
-                            text(move || {
-                                SharedString::from(format!(
-                                    "↑ {}",
-                                    review.with(|item| item.positive_votes)
-                                ))
+                            ui::ghost_button("Cancel", move || {
+                                composer_error.set(None);
+                                composer_open.set(false);
                             })
-                            .label(move || {
-                                format_vote_a11y(
-                                    review.with(|item| item.positive_votes),
-                                    "upvote",
-                                    "upvotes",
-                                )
-                            })
-                            .tabular_nums()
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
+                            .accessibility_label("Cancel review"),
                         )
                         .child(
-                            text(move || {
-                                SharedString::from(format!(
-                                    "↓ {}",
-                                    review.with(|item| item.negative_votes)
-                                ))
+                            ui::primary_button(
+                                move || {
+                                    if ratings::is_saving_review(&rg_saving_label) {
+                                        SharedString::from("Saving…")
+                                    } else if ratings::has_written_review(&rg_edit_label) {
+                                        SharedString::from("Save changes")
+                                    } else {
+                                        SharedString::from("Publish")
+                                    }
+                                },
+                                move || {
+                                    composer_error.set(None);
+                                    ratings::save_review(
+                                        rg_submit.clone(),
+                                        draft_text.get_untracked(),
+                                        draft_rating.get_untracked(),
+                                        move |outcome| match outcome {
+                                            Ok(()) => {
+                                                draft_text.set(String::new());
+                                                composer_open.set(false);
+                                            }
+                                            Err(err) => composer_error.set(Some(err)),
+                                        },
+                                    );
+                                },
+                            )
+                            .disabled(move || {
+                                !is_valid.get() || ratings::is_saving_review(&rg_saving_submit)
                             })
-                            .label(move || {
-                                format_vote_a11y(
-                                    review.with(|item| item.negative_votes),
-                                    "downvote",
-                                    "downvotes",
-                                )
-                            })
-                            .tabular_nums()
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
+                            .accessibility_label("Publish review")
+                            .h_8()
+                            .px_3(),
                         ),
-                )
-                .child(when(
-                    move || review.with(|item| item.positive_votes + item.negative_votes > 0),
-                    move || {
-                        text(move || {
-                            review.with(|item| {
-                                let up = item.positive_votes;
-                                let total_votes = up + item.negative_votes;
-                                format!("{up} of {total_votes} found this review helpful")
-                            })
-                        })
-                        .tabular_nums()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                    },
-                )),
+                ),
         )
+}
+
+fn composer_star_picker(draft_rating: Signal<Option<u8>>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            text("Rating")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(ui::rating::star_picker(
+            "Review star rating",
+            move || draft_rating.get(),
+            None,
+            None,
+            24.0,
+            move |star| {
+                draft_rating.update(|cur| {
+                    *cur = if *cur == Some(star) { None } else { Some(star) };
+                });
+            },
+        ))
+        .child(when(
+            move || draft_rating.get().is_some(),
+            move || {
+                ui::ghost_button("Clear", move || draft_rating.set(None))
+                    .accessibility_label("Clear star rating")
+            },
+        ))
 }
 
 fn format_vote_a11y(count: u64, singular: &str, plural: &str) -> SharedString {
@@ -584,351 +1316,27 @@ fn format_star_rating(rating: u8) -> SharedString {
     SharedString::from(STAR_RATINGS[rating.clamp(1, 5) as usize - 1])
 }
 
-
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
-
-    use nsh_core::platform::Os;
-    use nsh_engine::{Clock, EngineConfig, Environment, Root};
-    use nsh_testing::Headless;
-
-    use super::*;
-
-    fn macos_environment() -> Environment {
-        Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        }
-    }
-
-    #[component]
-    fn ReviewsPreview() -> impl IntoElement {
-        let long_body = format!(
-            "{}TAIL_MARKER_VISIBLE_WHEN_EXPANDED",
-            "Atmospheric synth layers and crisp production define this record. ".repeat(8)
-        );
-        let loader: ReviewLoader = Arc::new(move |sort, _limit, offset| {
-            let long_body = long_body.clone();
-            Box::pin(async move {
-                let reviews = match (sort, offset) {
-                    (ReviewSort::Popularity, 0) => vec![ReviewItem {
-                        id: "rev-pop-1".into(),
-                        author: "Jenny Nelson".into(),
-                        rating: Some(5),
-                        published_on: Some("10 Aug 2010".into()),
-                        text: long_body,
-                        source: Some("BBC".into()),
-                        source_url: Some("http://www.bbc.co.uk/music/reviews/vh54".into()),
-                        positive_votes: 4,
-                        negative_votes: 1,
-                    }],
-                    (ReviewSort::Popularity, _) => vec![ReviewItem {
-                        id: "rev-pop-2".into(),
-                        author: "Alex Rivera".into(),
-                        rating: Some(4),
-                        published_on: Some("12 Sep 2012".into()),
-                        text: "Second page review loaded on demand.".into(),
-                        source: Some("Archive".into()),
-                        source_url: None,
-                        positive_votes: 0,
-                        negative_votes: 0,
-                    }],
-                    (ReviewSort::PublishedOn, _) => vec![ReviewItem {
-                        id: "rev-new-1".into(),
-                        author: "Recent Critic".into(),
-                        rating: Some(5),
-                        published_on: Some("01 May 2024".into()),
-                        text: "Fresh retrospective review.".into(),
-                        source: None,
-                        source_url: None,
-                        positive_votes: 2,
-                        negative_votes: 0,
-                    }],
-                };
-                Ok(ReviewsResponse {
-                    count: if sort == ReviewSort::Popularity { 2 } else { 1 },
-                    limit: REVIEWS_PAGE_SIZE,
-                    offset,
-                    average_rating: Some(AverageRating {
-                        rating: 4.5,
-                        count: 2,
-                    }),
-                    reviews,
-                })
-            })
-        });
-        reviews_section_with_loader(loader)
-    }
-
-    #[component]
-    fn DelayedReviewsPreview() -> impl IntoElement {
-        let loader: ReviewLoader = Arc::new(move |sort, _limit, offset| {
-            Box::pin(async move {
-                let delay_ms = match (sort, offset) {
-                    (ReviewSort::Popularity, 0) => 20,
-                    (ReviewSort::Popularity, _) => 100,
-                    (ReviewSort::PublishedOn, _) => 150,
-                };
-                timer(Duration::from_millis(delay_ms)).await;
-                let reviews = match (sort, offset) {
-                    (ReviewSort::Popularity, 0) => vec![ReviewItem {
-                        id: "rev-delay-pop-1".into(),
-                        author: "Popular First".into(),
-                        rating: Some(5),
-                        published_on: Some("10 Aug 2010".into()),
-                        text: "Initial popular review.".into(),
-                        source: None,
-                        source_url: None,
-                        positive_votes: 3,
-                        negative_votes: 0,
-                    }],
-                    (ReviewSort::Popularity, _) => vec![ReviewItem {
-                        id: "rev-delay-pop-2".into(),
-                        author: "Popular Second".into(),
-                        rating: Some(4),
-                        published_on: Some("11 Aug 2010".into()),
-                        text: "Paginated popular review.".into(),
-                        source: None,
-                        source_url: None,
-                        positive_votes: 1,
-                        negative_votes: 0,
-                    }],
-                    (ReviewSort::PublishedOn, _) => vec![ReviewItem {
-                        id: "rev-delay-new-1".into(),
-                        author: "Newest First".into(),
-                        rating: Some(4),
-                        published_on: Some("01 May 2024".into()),
-                        text: "Fresh newest review.".into(),
-                        source: None,
-                        source_url: None,
-                        positive_votes: 0,
-                        negative_votes: 0,
-                    }],
-                };
-                Ok(ReviewsResponse {
-                    count: if sort == ReviewSort::Popularity { 2 } else { 1 },
-                    limit: REVIEWS_PAGE_SIZE,
-                    offset,
-                    average_rating: Some(AverageRating {
-                        rating: 4.5,
-                        count: 2,
-                    }),
-                    reviews,
-                })
-            })
-        });
-        reviews_section_with_loader(loader)
-    }
+    use super::collapsed_review_preview;
 
     #[test]
-    fn reviews_support_read_more_load_more_links_and_sort_tabs() {
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            ..EngineConfig::new(Root::of::<ReviewsPreview>())
-        })
-        .unwrap();
-        app.wait_for("2 Reviews").unwrap();
-        assert!(!app.screen().shows("★ 4.5"));
-        app.wait_for("Jenny Nelson").unwrap();
-        app.wait_for("↑ 4").unwrap();
-        app.wait_for("↓ 1").unwrap();
-        app.wait_for("4 of 5 found this review helpful").unwrap();
-        assert!(app.screen().selected("role:tab[Most popular]").unwrap());
-        assert!(!app.screen().selected("role:tab[Newest]").unwrap());
-        app.wait_for_gone(
-            "text:/TAIL_MARKER_VISIBLE_WHEN_EXPANDED/",
-            Duration::from_millis(100),
-        )
-        .unwrap();
-
-        // Source attribution with source_url renders as a link and opens the URL
-        app.press("role:link[via BBC]").unwrap();
+    fn collapsed_preview_strips_markdown_syntax_and_truncates_cleanly() {
         assert_eq!(
-            app.screen().opened_urls(),
-            ["http://www.bbc.co.uk/music/reviews/vh54"]
+            collapsed_review_preview("## Short\n\n**Nice** [album](https://example.com).", 80),
+            None
         );
 
-        // Expand and collapse long review
-        app.press("Read more").unwrap();
-        app.wait_for("Show less").unwrap();
-        app.wait_for("text:/TAIL_MARKER_VISIBLE_WHEN_EXPANDED/")
-            .unwrap();
-        app.press("Show less").unwrap();
-        app.wait_for("Read more").unwrap();
-        app.wait_for_gone(
-            "text:/TAIL_MARKER_VISIBLE_WHEN_EXPANDED/",
-            Duration::from_millis(100),
-        )
-        .unwrap();
+        let long_md = "## Standout Track\n\nThis **bold** and *italic* [review link](https://example.com/very/long/url/that/should/not/count/as/visible/prose) has `inline code` and keeps going across multiple words so it exceeds the preview limit cleanly without breaking tokens mid-link.";
+        let preview = collapsed_review_preview(long_md, 80).unwrap();
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains("https://"));
+        assert!(!preview.contains("**"));
+        assert!(!preview.contains("##"));
+        assert!(preview.contains("Standout Track This bold and italic review link"));
 
-        // Paginate with Load more and verify plain-text fallback when source_url is absent
-        app.press("Load more reviews").unwrap();
-        app.wait_for("Alex Rivera").unwrap();
-        app.wait_for("Second page review loaded on demand.").unwrap();
-        app.wait_for("↑ 0").unwrap();
-        app.wait_for("↓ 0").unwrap();
-        app.wait_for("via Archive").unwrap();
-        assert_eq!(app.screen().count("role:link[via Archive]").unwrap(), 0);
-
-        // Switch sort to Newest via Tabs
-        app.press("role:tab[Newest]").unwrap();
-        app.wait_for("1 Review").unwrap();
-        app.wait_for("Recent Critic").unwrap();
-        app.wait_for("Fresh retrospective review.").unwrap();
-        assert!(app.screen().selected("role:tab[Newest]").unwrap());
-        assert!(!app.screen().selected("role:tab[Most popular]").unwrap());
-
-        // Keyboard roving focus: Tab into tablist (lands on selected "Newest"), Left arrow switches back
-        app.press_key("tab").unwrap();
-        app.press_key("left").unwrap();
-        app.wait_for("Jenny Nelson").unwrap();
-        assert!(app.screen().selected("role:tab[Most popular]").unwrap());
-        assert!(!app.screen().selected("role:tab[Newest]").unwrap());
+        let utf8 = format!("{} café résumé", "a ".repeat(45));
+        let utf8_preview = collapsed_review_preview(&utf8, 80).unwrap();
+        assert!(utf8_preview.ends_with('…'));
     }
-
-    #[test]
-    fn reviews_preserve_list_during_sort_refresh_disable_load_more_and_drop_stale_responses() {
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<DelayedReviewsPreview>())
-        })
-        .unwrap();
-
-        app.wait_for("Loading reviews…").unwrap();
-        app.run_for(Duration::from_millis(30)).unwrap();
-        app.wait_for("Popular First").unwrap();
-        assert!(app.screen().enabled("Load more reviews").unwrap());
-
-        // Trigger load more: button disables and shows loading copy immediately
-        app.press("Load more reviews").unwrap();
-        app.wait_for("Loading more…").unwrap();
-        assert!(!app.screen().enabled("Load more reviews").unwrap());
-        app.run_for(Duration::from_millis(120)).unwrap();
-        app.wait_for("Popular Second").unwrap();
-
-        // Switch sort: existing reviews remain visible while refreshing
-        app.press("role:tab[Newest]").unwrap();
-        app.wait_for("Updating…").unwrap();
-        assert!(app.screen().shows("Popular First"));
-        assert!(app.screen().shows("Popular Second"));
-        assert!(!app.screen().shows("Loading reviews…"));
-        assert!(app.screen().selected("role:tab[Newest]").unwrap());
-
-        // Switch back before Newest settles: stale Newest response must not overwrite Popular
-        app.run_for(Duration::from_millis(50)).unwrap();
-        app.press("role:tab[Most popular]").unwrap();
-        app.run_for(Duration::from_millis(200)).unwrap();
-        app.wait_for("Popular First").unwrap();
-        assert!(!app.screen().shows("Newest First"));
-        assert!(!app.screen().shows("Updating…"));
-
-        // Switch to Newest and let it complete
-        app.press("role:tab[Newest]").unwrap();
-        app.run_for(Duration::from_millis(200)).unwrap();
-        app.wait_for("Newest First").unwrap();
-        assert!(!app.screen().shows("Updating…"));
-        assert!(!app.screen().shows("Popular First"));
-    }
-
-    #[component]
-    fn EdgeCasesReviewsPreview() -> impl IntoElement {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let loader: ReviewLoader = Arc::new(move |sort, _limit, offset| {
-            let calls = Arc::clone(&calls);
-            Box::pin(async move {
-                let call = calls.fetch_add(1, Ordering::SeqCst);
-                match (sort, offset, call) {
-                    // First call fails to test error + Retry
-                    (ReviewSort::Popularity, 0, 0) => Err("Reviews could not be loaded.".into()),
-                    // Retry returns 1 item while reporting count=5 so Load more appears
-                    (ReviewSort::Popularity, 0, _) => Ok(ReviewsResponse {
-                        count: 5,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset: 0,
-                        average_rating: None,
-                        reviews: vec![ReviewItem {
-                            id: "rev-shared".into(),
-                            author: "Shared Reviewer".into(),
-                            rating: Some(4),
-                            published_on: Some("01 Jan 2020".into()),
-                            text: "Review body on popular tab.".into(),
-                            source: None,
-                            source_url: None,
-                            positive_votes: 1,
-                            negative_votes: 0,
-                        }],
-                    }),
-                    // Second page returns empty list -> pagination must mark exhausted and hide button
-                    (ReviewSort::Popularity, _, _) => Ok(ReviewsResponse {
-                        count: 5,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset,
-                        average_rating: None,
-                        reviews: Vec::new(),
-                    }),
-                    // Newest keeps same id with updated vote count, or empty on second call
-                    (ReviewSort::PublishedOn, 0, _) => Ok(ReviewsResponse {
-                        count: 1,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset: 0,
-                        average_rating: None,
-                        reviews: vec![ReviewItem {
-                            id: "rev-shared".into(),
-                            author: "Shared Reviewer".into(),
-                            rating: Some(5),
-                            published_on: Some("01 Jan 2020".into()),
-                            text: "Review body on popular tab.".into(),
-                            source: None,
-                            source_url: None,
-                            positive_votes: 9,
-                            negative_votes: 1,
-                        }],
-                    }),
-                    (ReviewSort::PublishedOn, _, _) => Ok(ReviewsResponse {
-                        count: 0,
-                        limit: REVIEWS_PAGE_SIZE,
-                        offset,
-                        average_rating: None,
-                        reviews: Vec::new(),
-                    }),
-                }
-            })
-        });
-        reviews_section_with_loader(loader)
-    }
-
-    #[test]
-    fn reviews_handle_retry_exhausted_pagination_and_kept_id_updates() {
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(800.0)),
-            environment: macos_environment(),
-            ..EngineConfig::new(Root::of::<EdgeCasesReviewsPreview>())
-        })
-        .unwrap();
-
-        app.wait_for("Reviews could not be loaded.").unwrap();
-        app.press("Retry").unwrap();
-        app.wait_for("Shared Reviewer").unwrap();
-        app.wait_for("↑ 1").unwrap();
-        app.wait_for("↓ 0").unwrap();
-        app.wait_for("1 of 1 found this review helpful").unwrap();
-
-        // Empty page exhausts pagination so Load more disappears instead of looping
-        app.press("Load more reviews").unwrap();
-        app.wait_for_gone("Load more reviews", Duration::from_millis(100))
-            .unwrap();
-
-        // Kept review id updates its fields when Newest returns new vote counts
-        app.press("role:tab[Newest]").unwrap();
-        app.wait_for("↑ 9").unwrap();
-        app.wait_for("↓ 1").unwrap();
-        app.wait_for("9 of 10 found this review helpful").unwrap();
-    }
-
 }

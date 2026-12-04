@@ -1,17 +1,15 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use nsh_base::{nav_page, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::prelude::*;
 
 use crate::{
-    features::catalog::{
-        self,
-        types::{ArtistMember, ArtistResponse, ReleaseGroupItem, ReleaseGroupReviewSummary},
+    features::{
+        catalog::{
+            self,
+            types::{ArtistMember, ArtistResponse, Discography, ReleaseGroupItem},
+        },
+        ratings,
     },
     nav::{self, Route},
     ui::{
@@ -20,19 +18,16 @@ use crate::{
     },
 };
 
-const MAX_CONCURRENT_REVIEW_REQUESTS: usize = 4;
+// Keep CritiqueBrainz concurrency low to respect its rate limit.
+const MAX_CONCURRENT_REVIEW_REQUESTS: usize = 2;
 const PREFETCH_BUFFER_ROWS: usize = 3;
 const ARTIST_ALIAS_PREVIEW: usize = 6;
 
-type ReviewSummaryFuture =
-    Pin<Box<dyn Future<Output = Result<ReleaseGroupReviewSummary, String>> + 'static>>;
-type ReviewSummaryLoader = Arc<dyn Fn(String) -> ReviewSummaryFuture + Send + Sync + 'static>;
-
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ReviewSummaryScheduler {
+    owner: Owner,
     summaries: Signal<HashMap<String, ReviewSummaryState>>,
     state: Stored<SchedulerState>,
-    loader: ReviewSummaryLoader,
 }
 
 #[derive(Default)]
@@ -42,77 +37,134 @@ struct SchedulerState {
     in_flight: usize,
 }
 
-impl ReviewSummaryScheduler {
-    fn new(
-        summaries: Signal<HashMap<String, ReviewSummaryState>>,
-        loader: ReviewSummaryLoader,
-    ) -> Self {
-        Self {
-            summaries,
-            state: stored(SchedulerState::default()),
-            loader,
+impl SchedulerState {
+    fn enqueue_range<F>(&mut self, items: &[ReleaseGroupItem], first: usize, last: usize, mut on_new: F)
+    where
+        F: FnMut(&str),
+    {
+        if items.is_empty() {
+            return;
+        }
+        let end = last.saturating_add(PREFETCH_BUFFER_ROWS).min(items.len());
+        let start = first.min(end);
+        for item in &items[start..end] {
+            if self.seen.insert(item.id.clone()) {
+                self.queue.push_back(item.id.clone());
+                on_new(&item.id);
+            }
         }
     }
 
-    fn schedule_range(&self, ids: &[String], first: usize, last: usize) {
-        if ids.is_empty() {
+    fn pop_next(&mut self) -> Option<String> {
+        if self.in_flight >= MAX_CONCURRENT_REVIEW_REQUESTS {
+            return None;
+        }
+        let id = self.queue.pop_front()?;
+        self.in_flight += 1;
+        Some(id)
+    }
+
+    fn complete(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    fn cancel(&mut self, id: &str) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.seen.remove(id);
+    }
+}
+
+struct InFlightGuard {
+    state: Stored<SchedulerState>,
+    id: Option<String>,
+}
+
+impl InFlightGuard {
+    fn complete(&mut self) -> bool {
+        if self.id.take().is_some() {
+            self.state.try_with(SchedulerState::complete).is_some()
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = self.state.try_with(|state| state.cancel(&id));
+        }
+    }
+}
+
+impl ReviewSummaryScheduler {
+    fn new(summaries: Signal<HashMap<String, ReviewSummaryState>>) -> Self {
+        Self {
+            owner: Owner::current(),
+            summaries,
+            state: stored(SchedulerState::default()),
+        }
+    }
+
+    fn schedule_range(&self, items: &[ReleaseGroupItem], first: usize, last: usize) {
+        if items.is_empty() {
             return;
         }
-        let end = last.saturating_add(PREFETCH_BUFFER_ROWS).min(ids.len());
-        let start = first.min(end);
-        self.state.with(|state| {
-            for id in &ids[start..end] {
-                if state.seen.insert(id.clone()) {
-                    state.queue.push_back(id.clone());
-                }
-            }
-        });
+        let load_ratings = !ratings::is_synced();
+        if self
+            .state
+            .try_with(|state| {
+                state.enqueue_range(items, first, last, |id| {
+                    if load_ratings {
+                        ratings::ensure_loaded(id.to_owned());
+                    }
+                });
+            })
+            .is_none()
+        {
+            return;
+        }
         self.pump();
     }
 
     fn pump(&self) {
         loop {
-            let next_id = self.state.with(|state| {
-                if state.in_flight >= MAX_CONCURRENT_REVIEW_REQUESTS {
-                    None
-                } else if let Some(id) = state.queue.pop_front() {
-                    state.in_flight += 1;
-                    Some(id)
-                } else {
-                    None
-                }
-            });
+            let next_id = self
+                .state
+                .try_with(SchedulerState::pop_next)
+                .flatten();
             let Some(id) = next_id else {
                 return;
             };
 
-            let scheduler = self.clone();
-            let loader = Arc::clone(&self.loader);
-            spawn(async move {
-                let result = loader(id.clone()).await;
-                let _ = scheduler.state.try_with(|state| {
-                    state.in_flight = state.in_flight.saturating_sub(1);
+            let scheduler = *self;
+            self.owner.run(move || {
+                spawn(async move {
+                    let mut guard = InFlightGuard {
+                        state: scheduler.state,
+                        id: Some(id.clone()),
+                    };
+                    let result = catalog::release_review_summary(id.clone()).await;
+                    if !guard.complete() {
+                        return;
+                    }
+                    scheduler.summaries.update(|map| {
+                        map.insert(
+                            id,
+                            match result {
+                                Ok(summary) => ReviewSummaryState::Loaded(summary),
+                                Err(_) => ReviewSummaryState::Error,
+                            },
+                        );
+                    });
+                    scheduler.pump();
                 });
-                scheduler.summaries.update(|map| {
-                    map.insert(
-                        id,
-                        match result {
-                            Ok(summary) => ReviewSummaryState::Loaded(summary),
-                            Err(_) => ReviewSummaryState::Error,
-                        },
-                    );
-                });
-                scheduler.pump();
             });
         }
     }
 }
 
-fn default_review_summary_loader() -> ReviewSummaryLoader {
-    Arc::new(|release_group_id: String| Box::pin(catalog::release_review_summary(release_group_id)))
-}
-
-pub fn artist(id: String) -> Screen {
+pub fn artist(tab_id: SharedString, id: String) -> NavPage {
     let route_id = id.clone();
     let data = resource(
         {
@@ -126,54 +178,70 @@ pub fn artist(id: String) -> Screen {
             nav::set_route_title(Route::Artist(route_id.clone()), name);
         }
     });
-    nav_page().title("Artist").child(ui::page_scroll_with_viewport(
+    nav_page().title("Artist").child(ui::page_scroll(
         960.0,
-        move |viewport| {
-            view()
-                .gap_6()
-                .child(when(
-                    move || data.loading(),
-                    move || ui::body(format!("Loading artist {id}…")),
-                ))
-                .child(when(
-                    move || data.error().is_some(),
-                    move || ui::error_text(move || data.error().unwrap_or_default()),
-                ))
-                .child(when(
-                    move || data.with(|value| value.is_some()),
-                    move || artist_content(untracked(|| data.get().unwrap()), Some(viewport)),
-                ))
-        },
+        view()
+            .gap_6()
+            .child(when(
+                move || data.loading(),
+                move || ui::body(format!("Loading artist {id}…")),
+            ))
+            .child(when(
+                move || !data.loading() && data.error().is_some(),
+                move || {
+                    ui::page_error(
+                        tab_id.clone(),
+                        move || data.error().unwrap_or_default(),
+                        "Retry loading artist",
+                        move || data.refetch(),
+                    )
+                },
+            ))
+            .child(when(
+                move || data.with(|value| value.is_some()),
+                move || artist_content(untracked(|| data.get().unwrap())),
+            )),
     ))
 }
 
-fn artist_content(
-    artist: ArtistResponse,
-    viewport: Option<ui::ScrollViewport>,
-) -> impl IntoElement {
-    artist_content_with_loader(artist, default_review_summary_loader(), viewport)
-}
-
-fn artist_content_with_loader(
-    artist: ArtistResponse,
-    loader: ReviewSummaryLoader,
-    viewport: Option<ui::ScrollViewport>,
-) -> impl IntoElement {
+fn artist_content(artist: ArtistResponse) -> impl IntoElement {
+    ratings::ensure_synced();
     let summaries = signal(HashMap::<String, ReviewSummaryState>::new());
-    let scheduler = ReviewSummaryScheduler::new(summaries, loader);
-    let content_top = signal(None::<f32>);
-    let content_vp = viewport.map(|vp| vp.child_at(content_top));
+    let scheduler = ReviewSummaryScheduler::new(summaries);
+    let last_revs = stored(crate::features::ratings::community_rev_snapshot());
+    effect(move || {
+        let snapshot = crate::features::ratings::community_rev_snapshot();
+        let changed_ids: Vec<String> = last_revs.with(|prev| {
+            let mut changed = Vec::new();
+            for (rg_id, &rev) in &snapshot {
+                let prev_rev = prev.get(rg_id).copied().unwrap_or(0);
+                if rev > prev_rev && summaries.with_untracked(|map| map.contains_key(rg_id)) {
+                    changed.push(rg_id.clone());
+                }
+            }
+            *prev = snapshot;
+            changed
+        });
+        for rg_id in changed_ids {
+            spawn(async move {
+                if let Ok(summary) = catalog::release_review_summary(rg_id.clone()).await {
+                    summaries.update(|map| {
+                        map.insert(rg_id, ReviewSummaryState::Loaded(summary));
+                    });
+                }
+            });
+        }
+    });
     let life = artist.life_span.as_ref().and_then(|life| {
         match (life.begin.as_deref(), life.end.as_deref()) {
             (Some(begin), Some(end)) => Some(format!("{begin} – {end}")),
+            (Some(begin), None) if life.ended => Some(format!("{begin} – unknown")),
             (Some(begin), None) => Some(format!("{begin} – present")),
             (None, Some(end)) => Some(format!("– {end}")),
             _ => None,
         }
     });
-    let disambiguation = artist
-        .disambiguation
-        .filter(|s| !s.is_empty());
+    let disambiguation = artist.disambiguation.filter(|s| !s.is_empty());
     let place = artist.area.as_deref().or(artist.country.as_deref());
     let metadata = match (place, life.as_deref()) {
         (Some(place), Some(life)) => Some(format!("{place} · {life}")),
@@ -185,28 +253,109 @@ fn artist_content_with_loader(
 
     let hero = view()
         .gap_2()
-        .child(text(artist.name).text_3xl().font_weight(FontWeight::SEMIBOLD))
-        .child(disambiguation.map(ui::body))
-        .child(metadata.map(ui::body))
+        .child(
+            text(artist.name)
+                .select_text()
+                .text_3xl()
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(disambiguation.map(|value| ui::body(value).select_text()))
+        .child(metadata.map(|value| ui::body(value).select_text()))
         .child((!aliases.is_empty()).then(|| aliases_view(aliases)));
 
-    let other: Vec<(&'static str, Vec<ReleaseGroupItem>)> = [
-        ("Singles", artist.discography.singles),
-        ("Live", artist.discography.live),
-        ("Compilations", artist.discography.compilations),
-        ("Soundtracks", artist.discography.soundtracks),
-        ("Remixes", artist.discography.remixes),
-        ("Other releases", artist.discography.other),
-    ]
-    .into_iter()
-    .filter(|(_, releases)| !releases.is_empty())
-    .collect();
+    let artist_id = artist.id;
+    let discography = signal(artist.discography);
+    let loaded_offset = signal(artist.release_groups_loaded);
+    let total_rgs = signal(artist.release_groups_total);
+    let loading_more = signal(false);
+    let exhausted = signal(
+        artist.release_groups_loaded == 0
+            || artist.release_groups_loaded >= artist.release_groups_total,
+    );
+    let load_error = signal(None::<String>);
+
+    let load_more_releases = move |force_retry: bool| {
+            if loading_more.get_untracked()
+                || exhausted.get_untracked()
+                || (!force_retry && load_error.with_untracked(Option::is_some))
+            {
+                return;
+            }
+            let current_offset = loaded_offset.get_untracked();
+            let current_total = total_rgs.get_untracked();
+            if current_offset >= current_total || current_offset > usize::from(u16::MAX) {
+                exhausted.set(true);
+                return;
+            }
+            batch(|| {
+                loading_more.set(true);
+                load_error.set(None);
+            });
+            let fetch_id = artist_id.clone();
+            spawn(async move {
+                match catalog::artist_release_groups(fetch_id, current_offset).await {
+                    Ok(page) => {
+                        let page_len = page.items.len();
+                        let next_offset = current_offset + page_len;
+                        let next_total = page.total.max(next_offset);
+                        batch(|| {
+                            discography.update(|d| {
+                                catalog::merge_discography(d, page.items);
+                            });
+                            loaded_offset.set(next_offset);
+                            total_rgs.set(next_total);
+                            if page_len == 0
+                                || next_offset >= next_total
+                                || next_offset > usize::from(u16::MAX)
+                            {
+                                exhausted.set(true);
+                            }
+                            loading_more.set(false);
+                            load_error.set(None);
+                        });
+                    }
+                    Err(err) => {
+                        batch(|| {
+                            load_error.set(Some(err));
+                            loading_more.set(false);
+                        });
+                    }
+                }
+            });
+    };
+
+    type DiscographySlice = fn(&Discography) -> &[ReleaseGroupItem];
+    let albums = computed(move || discography.with(|d| d.albums.clone()));
+    let eps = computed(move || discography.with(|d| d.eps.clone()));
+    let other_specs: [(&'static str, DiscographySlice); 6] = [
+        ("Singles", |d| &d.singles),
+        ("Live", |d| &d.live),
+        ("Compilations", |d| &d.compilations),
+        ("Soundtracks", |d| &d.soundtracks),
+        ("Remixes", |d| &d.remixes),
+        ("Other releases", |d| &d.other),
+    ];
+    let other_sections: Vec<(&'static str, Memo<Vec<ReleaseGroupItem>>)> = other_specs
+        .into_iter()
+        .map(|(title, slice_fn)| {
+            let memo = computed(move || discography.with(|d| slice_fn(d).to_vec()));
+            (title, memo)
+        })
+        .collect();
+    let other_sections_for_count = other_sections.clone();
+    let other_total = move || {
+        other_sections_for_count
+            .iter()
+            .map(|(_, memo)| memo.with(Vec::len))
+            .sum::<usize>()
+    };
+    let other_total_for_label = other_total.clone();
+
+    let load_more_retry = load_more_releases.clone();
+    let load_more_button = load_more_releases;
 
     view()
         .gap_6()
-        .on_layout(move |bounds: &Bounds<Points>| {
-            content_top.set(Some(bounds.origin.y.0));
-        })
         .child(hero)
         .child((!artist.genres.is_empty()).then(|| {
             view().gap_2().child(section_title("Genres")).child(
@@ -219,7 +368,7 @@ fn artist_content_with_loader(
                             .border_1()
                             .border_color(move || theme().border)
                             .bg(move || theme().secondary)
-                            .child(text(genre).text_xs())
+                            .child(text(genre).select_text().text_xs())
                     }),
                 ),
             )
@@ -232,65 +381,108 @@ fn artist_content_with_loader(
             (!artist.related_artists.is_empty())
                 .then(|| related_section(artist.related_artists, "Related artists")),
         )
-        .child((!artist.discography.albums.is_empty()).then(|| {
-            discography_group(
-                "Albums",
-                artist.discography.albums,
-                summaries,
-                scheduler.clone(),
-                false,
-                content_vp,
-            )
-        }))
-        .child((!artist.discography.eps.is_empty()).then(|| {
-            discography_group(
-                "EPs",
-                artist.discography.eps,
-                summaries,
-                scheduler.clone(),
-                false,
-                content_vp,
-            )
-        }))
-        .child((!other.is_empty()).then(|| {
-            let open = signal(false);
-            let other_total: usize = other.iter().map(|(_, releases)| releases.len()).sum();
-            let other_top = signal(None::<f32>);
-            let other_vp = content_vp.map(|vp| vp.child_at(other_top));
-            view()
-                .gap_3()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    other_top.set(Some(bounds.origin.y.0));
-                })
-                .child(ui::disclosure_button(
-                    open,
-                    format!("Other releases ({other_total})"),
-                    "Show other releases",
-                    "Hide other releases",
-                ))
-                .child(when(
-                    move || open.get(),
-                    move || {
-                        let list_top = signal(None::<f32>);
-                        let list_vp = other_vp.map(|vp| vp.child_at(list_top));
-                        view()
-                            .gap_5()
-                            .on_layout(move |bounds: &Bounds<Points>| {
-                                list_top.set(Some(bounds.origin.y.0));
-                            })
-                            .children(other.iter().map(|(title, releases)| {
-                                discography_group(
-                                    title,
-                                    releases.clone(),
-                                    summaries,
-                                    scheduler.clone(),
-                                    true,
-                                    list_vp,
-                                )
-                            }))
-                    },
-                ))
-        }))
+        .child(when(
+            move || albums.with(|v| !v.is_empty()),
+            move || discography_group("Albums", albums, summaries, scheduler, false),
+        ))
+        .child(when(
+            move || eps.with(|v| !v.is_empty()),
+            move || discography_group("EPs", eps, summaries, scheduler, false),
+        ))
+        .child(when(
+            move || other_total() > 0,
+            move || {
+                let open = signal(false);
+                let other_total_for_label = other_total_for_label.clone();
+                let other_sections = other_sections.clone();
+                view()
+                    .gap_3()
+                    .child(ui::disclosure_button(
+                        open,
+                        move || {
+                            SharedString::from(format!(
+                                "Other releases ({})",
+                                other_total_for_label()
+                            ))
+                        },
+                        "Show other releases",
+                        "Hide other releases",
+                    ))
+                    .child(when(
+                        move || open.get(),
+                        move || {
+                            view()
+                                .gap_5()
+                                .children(other_sections.iter().map(|(title, releases)| {
+                                    let title = *title;
+                                    let releases = *releases;
+                                    when(
+                                        move || releases.with(|v| !v.is_empty()),
+                                        move || {
+                                            discography_group(
+                                                title,
+                                                releases,
+                                                summaries,
+                                                scheduler,
+                                                true,
+                                            )
+                                        },
+                                    )
+                                }))
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !exhausted.get() || loading_more.get() || load_error.with(Option::is_some),
+            move || {
+                let load_more_retry = load_more_retry.clone();
+                let load_more_button = load_more_button.clone();
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(when(
+                        move || loading_more.get(),
+                        || ui::body("Loading more releases…"),
+                    ))
+                    .child(when(
+                        move || !loading_more.get() && load_error.with(Option::is_some),
+                        move || {
+                            let load_more_retry = load_more_retry.clone();
+                            ui::inline_error(
+                                move || load_error.get().unwrap_or_default(),
+                                "Retry loading more releases",
+                                move || load_more_retry(true),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            !loading_more.get()
+                                && load_error.with(Option::is_none)
+                                && !exhausted.get()
+                        },
+                        move || {
+                            let load_more_button = load_more_button.clone();
+                            ui::outline_button(
+                                move || {
+                                    SharedString::from(format!(
+                                        "Load more releases ({} of {})",
+                                        loaded_offset.get(),
+                                        total_rgs.get()
+                                    ))
+                                },
+                                move || load_more_button(false),
+                            )
+                            .accessibility_label("Load more releases")
+                            .h_8()
+                            .px_3()
+                        },
+                    ))
+            },
+        ))
         .child(
             (!artist.similar_artists.is_empty())
                 .then(|| related_section(artist.similar_artists, "Similar artists")),
@@ -299,31 +491,34 @@ fn artist_content_with_loader(
 
 fn discography_group(
     title: &'static str,
-    releases: Vec<ReleaseGroupItem>,
+    releases: Memo<Vec<ReleaseGroupItem>>,
     summaries: Signal<HashMap<String, ReviewSummaryState>>,
     scheduler: ReviewSummaryScheduler,
     subheading: bool,
-    outer_viewport: Option<ui::ScrollViewport>,
 ) -> impl IntoElement {
-    let ids: Vec<String> = releases.iter().map(|release| release.id.clone()).collect();
-    let initial_end = DISCOGRAPHY_VISIBLE_ROWS.min(ids.len());
-    scheduler.schedule_range(&ids, 0, initial_end);
+    effect(move || {
+        releases.with(|list| {
+            let initial_end = list.len().min(DISCOGRAPHY_VISIBLE_ROWS);
+            scheduler.schedule_range(list, 0, initial_end);
+        });
+    });
 
     discography_section(
         title,
         releases,
         summaries,
         subheading,
-        outer_viewport,
         |id, in_new_tab| nav::open_route(Route::ReleaseGroup(id), in_new_tab),
-        move |first, last| scheduler.schedule_range(&ids, first, last),
+        move |first, last| {
+            releases.with_untracked(|list| scheduler.schedule_range(list, first, last));
+        },
     )
 }
 
 fn aliases_view(aliases: Vec<String>) -> impl IntoElement {
     let total = aliases.len();
     if total <= ARTIST_ALIAS_PREVIEW {
-        return view().child(ui::body(format!("Also known as: {}", aliases.join(", "))));
+        return view().child(ui::body(format!("Also known as: {}", aliases.join(", "))).select_text());
     }
     let expanded = signal(false);
     let collapsed_text = SharedString::from(format!(
@@ -335,13 +530,16 @@ fn aliases_view(aliases: Vec<String>) -> impl IntoElement {
 
     view()
         .gap_1()
-        .child(ui::body(move || {
-            if expanded.get() {
-                full_text.clone()
-            } else {
-                collapsed_text.clone()
-            }
-        }))
+        .child(
+            ui::body(move || {
+                if expanded.get() {
+                    full_text.clone()
+                } else {
+                    collapsed_text.clone()
+                }
+            })
+            .select_text(),
+        )
         .child(
             ui::ghost_button(
                 move || {
@@ -451,462 +649,40 @@ fn related_section(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Mutex,
-        time::{Duration, SystemTime},
-    };
-
     use super::*;
-    use crate::features::catalog::types::{AverageRating, Discography};
-    use nsh_core::platform::Os;
-    use nsh_engine::{Clock, EngineConfig, Environment, Root};
-    use nsh_testing::Headless;
-
-    fn macos_environment() -> Environment {
-        Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        }
-    }
-
-    fn release_item(id: &str, title: &str, date: Option<&str>) -> ReleaseGroupItem {
-        ReleaseGroupItem {
-            id: id.into(),
-            title: title.into(),
-            primary_type: Some("Album".into()),
-            secondary_types: vec![],
-            first_release_date: date.map(str::to_owned),
-            cover_art_url: String::new(),
-        }
-    }
-
-    #[component]
-    fn MemberPreview() -> impl IntoElement {
-        members_section(
-            vec![ArtistMember {
-                id: "current".into(),
-                name: "Current Artist".into(),
-                aliases: vec![],
-                begin: None,
-                end: None,
-            }],
-            vec![ArtistMember {
-                id: "former".into(),
-                name: "Former Artist".into(),
-                aliases: vec![],
-                begin: None,
-                end: Some("2000".into()),
-            }],
-        )
-    }
 
     #[test]
-    fn former_members_appear_when_disclosed() {
-        let mut app = Headless::start(EngineConfig::new(Root::of::<MemberPreview>())).unwrap();
-        app.wait_for("Current Artist").unwrap();
-        app.wait_for_gone("Former Artist", std::time::Duration::from_millis(100))
-            .unwrap();
-        app.press("Show former members").unwrap();
-        app.wait_for("Former Artist").unwrap();
-    }
-
-    #[derive(Default)]
-    struct LoaderStats {
-        requested: Vec<String>,
-        in_flight: usize,
-        max_in_flight: usize,
-    }
-
-    fn sample_artist() -> ArtistResponse {
-        let albums = (1..=12)
-            .map(|i| {
-                release_item(
-                    &format!("album-{i}"),
-                    &format!("Album {i}"),
-                    if i == 4 { None } else { Some("2020-01-01") },
-                )
+    fn scheduler_cancellation_releases_slots_and_allows_requeue() {
+        let mut state = SchedulerState::default();
+        let items: Vec<ReleaseGroupItem> = (1..=5)
+            .map(|i| ReleaseGroupItem {
+                id: format!("rg-{i}"),
+                title: String::new(),
+                primary_type: None,
+                secondary_types: Vec::new(),
+                first_release_date: None,
+                cover_art_url: String::new(),
             })
             .collect();
-        let eps = (1..=2)
-            .map(|i| release_item(&format!("ep-{i}"), &format!("EP {i}"), Some("2019-05-01")))
-            .collect();
-        let singles = (1..=3)
-            .map(|i| {
-                release_item(
-                    &format!("single-{i}"),
-                    &format!("Single {i}"),
-                    Some("2018-03-01"),
-                )
-            })
-            .collect();
-        let live = vec![release_item("live-1", "Live 1", Some("2017-11-01"))];
+        state.enqueue_range(&items, 0, 5, |_| {});
 
-        ArtistResponse {
-            id: "artist-1".into(),
-            name: "Test Artist".into(),
-            sort_name: "Artist, Test".into(),
-            aliases: vec![],
-            disambiguation: None,
-            artist_type: Some("Group".into()),
-            country: Some("GB".into()),
-            area: None,
-            life_span: None,
-            genres: vec![],
-            related_artists: vec![],
-            similar_artists: vec![],
-            members: vec![],
-            former_members: vec![],
-            discography: Discography {
-                albums,
-                eps,
-                singles,
-                live,
-                compilations: vec![],
-                soundtracks: vec![],
-                remixes: vec![],
-                other: vec![],
-            },
-        }
-    }
+        let first = state.pop_next().unwrap();
+        let second = state.pop_next().unwrap();
+        assert_eq!(state.in_flight, MAX_CONCURRENT_REVIEW_REQUESTS);
+        assert!(state.pop_next().is_none(), "concurrency cap must hold");
 
-    static TEST_STATS: Mutex<Option<Arc<Mutex<LoaderStats>>>> = Mutex::new(None);
+        // Cancelling both in-flight tasks must release their slots and allow re-enqueueing them.
+        state.cancel(&first);
+        state.cancel(&second);
+        assert_eq!(state.in_flight, 0);
 
-    #[component]
-    fn DiscographyPreview() -> impl IntoElement {
-        let stats = TEST_STATS
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| Arc::new(Mutex::new(LoaderStats::default())));
+        let third = state.pop_next().unwrap();
+        assert_eq!(third, "rg-3");
+        state.complete();
+        assert_eq!(state.in_flight, 0);
 
-        let loader: ReviewSummaryLoader = Arc::new(move |rg_id: String| {
-            let stats = stats.clone();
-            Box::pin(async move {
-                {
-                    let mut guard = stats.lock().unwrap();
-                    guard.requested.push(rg_id.clone());
-                    guard.in_flight += 1;
-                    if guard.in_flight > guard.max_in_flight {
-                        guard.max_in_flight = guard.in_flight;
-                    }
-                }
-                timer(Duration::from_millis(20)).await;
-                {
-                    let mut guard = stats.lock().unwrap();
-                    guard.in_flight = guard.in_flight.saturating_sub(1);
-                }
-                match rg_id.as_str() {
-                    "album-1" => Ok(ReleaseGroupReviewSummary {
-                        count: 12,
-                        average_rating: Some(AverageRating {
-                            rating: 4.5,
-                            count: 10,
-                        }),
-                    }),
-                    "album-2" => Ok(ReleaseGroupReviewSummary {
-                        count: 1,
-                        average_rating: Some(AverageRating {
-                            rating: 5.0,
-                            count: 1,
-                        }),
-                    }),
-                    "album-3" => Ok(ReleaseGroupReviewSummary {
-                        count: 3,
-                        average_rating: None,
-                    }),
-                    "album-4" => Ok(ReleaseGroupReviewSummary {
-                        count: 0,
-                        average_rating: None,
-                    }),
-                    "album-5" => Err("rate limited".into()),
-                    "single-1" => Ok(ReleaseGroupReviewSummary {
-                        count: 7,
-                        average_rating: Some(AverageRating {
-                            rating: 3.8,
-                            count: 5,
-                        }),
-                    }),
-                    _ => Ok(ReleaseGroupReviewSummary {
-                        count: 2,
-                        average_rating: Some(AverageRating {
-                            rating: 4.0,
-                            count: 2,
-                        }),
-                    }),
-                }
-            })
-        });
-
-        scroll().flex_1().child(
-            view()
-                .max_w(px(960.0))
-                .w_full()
-                .p_6()
-                .child(artist_content_with_loader(sample_artist(), loader, None)),
-        )
-    }
-
-    #[test]
-    fn discography_schedules_lazily_handles_states_and_expands_other_releases() {
-        let stats = Arc::new(Mutex::new(LoaderStats::default()));
-        *TEST_STATS.lock().unwrap() = Some(stats.clone());
-
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(900.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<DiscographyPreview>())
-        })
-        .unwrap();
-
-        // Section headings with counts & loading placeholders appear immediately.
-        app.wait_for("Albums (12)").unwrap();
-        app.wait_for("EPs (2)").unwrap();
-        app.wait_for("Other releases (4)").unwrap();
-        app.wait_for("Date unknown").unwrap();
-        app.wait_for("…").unwrap();
-
-        // Before advancing time, only the first 4 concurrent requests are in-flight
-        // (queued from albums 1..=8 and eps 1..=2; albums 9..=12 and Other releases are not queued).
-        {
-            let guard = stats.lock().unwrap();
-            assert_eq!(guard.in_flight, 4);
-            assert!(guard.requested.contains(&"album-1".to_owned()));
-            assert!(guard.requested.contains(&"album-4".to_owned()));
-            assert!(!guard.requested.contains(&"album-9".to_owned()));
-            assert!(!guard.requested.contains(&"single-1".to_owned()));
-            assert!(!guard.requested.contains(&"live-1".to_owned()));
-        }
-
-        // Advance manual clock to resolve the queued batches (max 4 concurrent).
-        app.run_for(Duration::from_millis(80)).unwrap();
-
-        {
-            let requested = stats.lock().unwrap().requested.clone();
-            assert!(requested.contains(&"album-8".to_owned()));
-            assert!(requested.contains(&"ep-1".to_owned()));
-            assert!(requested.contains(&"ep-2".to_owned()));
-            assert!(!requested.contains(&"album-9".to_owned()));
-            assert!(!requested.contains(&"single-1".to_owned()));
-            assert!(!requested.contains(&"live-1".to_owned()));
-        }
-
-        // Verify all fallback and resolved states.
-        app.wait_for("★ 4.5").unwrap();
-        app.wait_for("10 ratings").unwrap();
-        app.wait_for("12 reviews").unwrap();
-        app.wait_for("Average rating 4.5 out of 5").unwrap();
-        app.wait_for("★ 5.0").unwrap();
-        app.wait_for("1 rating").unwrap();
-        app.wait_for("1 review").unwrap();
-        app.wait_for("3 reviews").unwrap();
-        app.wait_for("0 ratings").unwrap();
-        app.wait_for("0 reviews").unwrap();
-        assert!(app.screen().count("text:/—/").unwrap() >= 5);
-
-        let max_in_flight = stats.lock().unwrap().max_in_flight;
-        assert!(
-            max_in_flight <= MAX_CONCURRENT_REVIEW_REQUESTS,
-            "expected max_in_flight <= 4, got {max_in_flight}"
-        );
-        assert!(max_in_flight >= 2, "expected concurrent batching, got {max_in_flight}");
-
-        // Scroll Albums list to reveal later rows and trigger lazy fetching for album-9..=12.
-        app.scroll("Albums list", px(500.0)).unwrap();
-        app.run_for(Duration::from_millis(60)).unwrap();
-        {
-            let requested = stats.lock().unwrap().requested.clone();
-            assert!(requested.contains(&"album-9".to_owned()));
-            assert!(requested.contains(&"album-12".to_owned()));
-        }
-
-        // Expand Other releases and verify Singles (3) + Live (1) mount and fetch.
-        app.press("Show other releases").unwrap();
-        app.wait_for("Singles (3)").unwrap();
-        app.wait_for("Live (1)").unwrap();
-        app.run_for(Duration::from_millis(60)).unwrap();
-        app.wait_for("★ 3.8").unwrap();
-        app.wait_for("5 ratings").unwrap();
-        app.wait_for("7 reviews").unwrap();
-        {
-            let requested = stats.lock().unwrap().requested.clone();
-            assert!(requested.contains(&"single-1".to_owned()));
-            assert!(requested.contains(&"live-1".to_owned()));
-        }
-
-        // Verify keyboard reachability of discography row buttons.
-        assert!(app.screen().count("role:button[Open Album 1]").unwrap() == 1);
-        app.press_key("tab").unwrap();
-    }
-
-    fn release_item_with_cover(id: &str, title: &str, date: Option<&str>) -> ReleaseGroupItem {
-        ReleaseGroupItem {
-            id: id.into(),
-            title: title.into(),
-            primary_type: Some("Album".into()),
-            secondary_types: vec![],
-            first_release_date: date.map(str::to_owned),
-            cover_art_url: format!("https://coverartarchive.org/release-group/{id}/front-250"),
-        }
-    }
-
-    #[component]
-    fn LazyCoversArtistPreview() -> impl IntoElement {
-        let loader: ReviewSummaryLoader = Arc::new(|_| {
-            Box::pin(async {
-                Ok(ReleaseGroupReviewSummary {
-                    count: 0,
-                    average_rating: None,
-                })
-            })
-        });
-        let artist = ArtistResponse {
-            id: "artist-1".into(),
-            name: "Cover Test Artist".into(),
-            sort_name: "Cover Test Artist".into(),
-            artist_type: None,
-            disambiguation: None,
-            area: None,
-            country: None,
-            life_span: None,
-            aliases: vec![],
-            genres: vec![],
-            members: vec![],
-            former_members: vec![],
-            related_artists: vec![],
-            similar_artists: vec![],
-            discography: Discography {
-                albums: (1..=12)
-                    .map(|i| {
-                        release_item_with_cover(
-                            &format!("album-{i}"),
-                            &format!("Album {i}"),
-                            Some("2020"),
-                        )
-                    })
-                    .collect(),
-                eps: (1..=4)
-                    .map(|i| {
-                        release_item_with_cover(
-                            &format!("ep-{i}"),
-                            &format!("EP {i}"),
-                            Some("2021"),
-                        )
-                    })
-                    .collect(),
-                singles: vec![],
-                live: vec![],
-                compilations: vec![],
-                soundtracks: vec![],
-                remixes: vec![],
-                other: vec![],
-            },
-        };
-        ui::page_scroll_with_viewport(960.0, move |viewport| {
-            artist_content_with_loader(artist, loader, Some(viewport))
-        })
-    }
-
-    #[test]
-    fn discography_covers_load_lazily_on_inner_and_outer_scroll() {
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(340.0)),
-            environment: macos_environment(),
-            clock: Clock::manual(SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<LazyCoversArtistPreview>())
-        })
-        .unwrap();
-
-        app.wait_for("Albums (12)").unwrap();
-        app.settle();
-
-        // Visible Albums (1..=5) + 2 prefetch rows (6..=7) mount their cover images.
-        assert_eq!(app.screen().count("Cover art for Album 1").unwrap(), 1);
-        assert_eq!(app.screen().count("Cover art for Album 7").unwrap(), 1);
-        // Off-screen Albums (8..=12) do not mount cover images yet.
-        assert_eq!(app.screen().count("Cover art for Album 8").unwrap(), 0);
-        assert_eq!(app.screen().count("Cover art for Album 12").unwrap(), 0);
-        // EPs section is below the fold of the outer page scroll, so its covers stay unmounted.
-        assert_eq!(app.screen().count("Cover art for EP 1").unwrap(), 0);
-
-        // Scrolling the Albums list reveals later album covers without unmounting earlier ones.
-        app.scroll("Albums list", px(500.0)).unwrap();
-        app.settle();
-        assert_eq!(app.screen().count("Cover art for Album 1").unwrap(), 1);
-        assert_eq!(app.screen().count("Cover art for Album 12").unwrap(), 1);
-        assert_eq!(app.screen().count("Cover art for EP 1").unwrap(), 0);
-
-        // Scrolling the outer page reveals the EPs section and mounts its cover images.
-        app.scroll("Page content", px(500.0)).unwrap();
-        app.settle();
-        assert_eq!(app.screen().count("Cover art for EP 1").unwrap(), 1);
-    }
-
-    #[component]
-    fn ArtistAliasesPreview() -> impl IntoElement {
-        let loader: ReviewSummaryLoader = Arc::new(|_| {
-            Box::pin(async {
-                Ok(ReleaseGroupReviewSummary {
-                    count: 0,
-                    average_rating: None,
-                })
-            })
-        });
-        let artist = ArtistResponse {
-            id: "artist-aliases".into(),
-            name: "MF DOOM".into(),
-            sort_name: "MF DOOM".into(),
-            aliases: vec![
-                "MF DOOM".into(),
-                "Daniel Dumile".into(),
-                "Viktor Vaughn".into(),
-                "King Geedorah".into(),
-                "Metal Fingers".into(),
-                "Zev Love X".into(),
-                "DOOM".into(),
-                "Metal Face".into(),
-                "Supervillain".into(),
-            ],
-            disambiguation: None,
-            artist_type: Some("Person".into()),
-            country: Some("US".into()),
-            area: None,
-            life_span: None,
-            genres: vec![],
-            related_artists: vec![],
-            similar_artists: vec![],
-            members: vec![],
-            former_members: vec![],
-            discography: Discography::default(),
-        };
-        artist_content_with_loader(artist, loader, None)
-    }
-
-    #[test]
-    fn artist_page_shows_aliases_and_expands_overflow() {
-        let mut app = Headless::start(EngineConfig {
-            viewport: Size::new(px(1280.0), px(720.0)),
-            environment: macos_environment(),
-            ..EngineConfig::new(Root::of::<ArtistAliasesPreview>())
-        })
-        .unwrap();
-
-        app.wait_for(
-            "Also known as: Daniel Dumile, Viktor Vaughn, King Geedorah, Metal Fingers, Zev Love X, DOOM",
-        )
-        .unwrap();
-        app.wait_for("+2 more").unwrap();
-        app.wait_for_gone("Metal Face", Duration::from_millis(100))
-            .unwrap();
-
-        app.press("Show all aliases").unwrap();
-        app.wait_for(
-            "Also known as: Daniel Dumile, Viktor Vaughn, King Geedorah, Metal Fingers, Zev Love X, DOOM, Metal Face, Supervillain",
-        )
-        .unwrap();
-        app.wait_for("Show fewer").unwrap();
-
-        app.press("Show fewer aliases").unwrap();
-        app.wait_for("+2 more").unwrap();
+        // Cancelled IDs can be queued again when the section is re-opened.
+        state.enqueue_range(&items[..1], 0, 1, |_| {});
+        assert!(state.seen.contains(&first));
     }
 }

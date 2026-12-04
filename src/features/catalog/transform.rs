@@ -41,7 +41,11 @@ where
     out
 }
 
-pub fn build_artist(artist: Artist, rgs: Vec<ReleaseGroup>) -> ArtistResponse {
+pub fn build_artist(
+    artist: Artist,
+    rgs: Vec<ReleaseGroup>,
+    release_groups_total: usize,
+) -> ArtistResponse {
     let id = artist.id;
     let aliases = normalize_aliases(
         &artist.name,
@@ -63,17 +67,15 @@ pub fn build_artist(artist: Artist, rgs: Vec<ReleaseGroup>) -> ArtistResponse {
         } else if relation.direction == "backward" {
             let member = ArtistMember {
                 id: target.id,
-                aliases: normalize_aliases(
-                    &target.name,
-                    target.aliases.into_iter().flatten().map(|alias| alias.name),
-                ),
                 name: target.name,
                 begin: relation.begin.map(|date| date.0),
                 end: relation.end.map(|date| date.0),
             };
             let key = member.id.clone();
             if relation.ended.unwrap_or(false) || member.end.is_some() {
-                former_members.insert(key, member);
+                if !members.contains_key(&key) {
+                    former_members.insert(key, member);
+                }
             } else {
                 former_members.remove(&key);
                 members.insert(key, member);
@@ -81,13 +83,14 @@ pub fn build_artist(artist: Artist, rgs: Vec<ReleaseGroup>) -> ArtistResponse {
         }
     }
 
+    let release_groups_loaded = rgs.len();
+    let release_groups_total = release_groups_total.max(release_groups_loaded);
+
     ArtistResponse {
         id,
         name: artist.name,
-        sort_name: artist.sort_name,
         aliases,
         disambiguation: non_empty_owned(artist.disambiguation),
-        artist_type: artist.artist_type.as_ref().and_then(enum_string),
         country: artist.country,
         area: artist.area.map(|area| area.name),
         life_span: artist.life_span.map(|life| LifeSpan {
@@ -109,12 +112,12 @@ pub fn build_artist(artist: Artist, rgs: Vec<ReleaseGroup>) -> ArtistResponse {
         members: members.into_values().collect(),
         former_members: former_members.into_values().collect(),
         discography: group_discography(rgs),
+        release_groups_loaded,
+        release_groups_total,
     }
 }
 
-pub fn group_discography(rgs: Vec<ReleaseGroup>) -> Discography {
-    let mut items: Vec<ReleaseGroupItem> = rgs.into_iter().map(release_group_item).collect();
-
+fn sort_release_groups(items: &mut [ReleaseGroupItem]) {
     // Newest first, undated items last, ties broken for determinism.
     items.sort_by(|a, b| {
         a.first_release_date
@@ -124,25 +127,93 @@ pub fn group_discography(rgs: Vec<ReleaseGroup>) -> Discography {
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+fn section_vec_mut(discography: &mut Discography, section: Section) -> &mut Vec<ReleaseGroupItem> {
+    match section {
+        Section::Albums => &mut discography.albums,
+        Section::Eps => &mut discography.eps,
+        Section::Singles => &mut discography.singles,
+        Section::Live => &mut discography.live,
+        Section::Compilations => &mut discography.compilations,
+        Section::Soundtracks => &mut discography.soundtracks,
+        Section::Remixes => &mut discography.remixes,
+        Section::Other => &mut discography.other,
+    }
+}
+
+pub fn group_discography(rgs: Vec<ReleaseGroup>) -> Discography {
+    let mut items: Vec<ReleaseGroupItem> = rgs.into_iter().map(release_group_item).collect();
+    sort_release_groups(&mut items);
 
     items
         .into_iter()
         .fold(Discography::default(), |mut out, item| {
-            match section_of(&item) {
-                Section::Albums => out.albums.push(item),
-                Section::Eps => out.eps.push(item),
-                Section::Singles => out.singles.push(item),
-                Section::Live => out.live.push(item),
-                Section::Compilations => out.compilations.push(item),
-                Section::Soundtracks => out.soundtracks.push(item),
-                Section::Remixes => out.remixes.push(item),
-                Section::Other => out.other.push(item),
-            }
+            let section = section_of(&item);
+            section_vec_mut(&mut out, section).push(item);
             out
         })
 }
 
-fn release_group_item(rg: ReleaseGroup) -> ReleaseGroupItem {
+pub fn build_artist_release_groups_page(
+    rgs: Vec<ReleaseGroup>,
+    total: usize,
+    offset: usize,
+) -> ArtistReleaseGroupsPage {
+    let items: Vec<ReleaseGroupItem> = rgs.into_iter().map(release_group_item).collect();
+    ArtistReleaseGroupsPage {
+        total: total.max(offset + items.len()),
+        items,
+        offset,
+    }
+}
+
+pub fn merge_discography(discography: &mut Discography, new_items: Vec<ReleaseGroupItem>) -> usize {
+    let mut seen: std::collections::HashSet<String> = [
+        &discography.albums,
+        &discography.eps,
+        &discography.singles,
+        &discography.live,
+        &discography.compilations,
+        &discography.soundtracks,
+        &discography.remixes,
+        &discography.other,
+    ]
+    .into_iter()
+    .flat_map(|list| list.iter().map(|item| item.id.clone()))
+    .collect();
+
+    let mut dirty = [false; 8];
+    let mut added = 0;
+    for item in new_items {
+        if !seen.insert(item.id.clone()) {
+            continue;
+        }
+        let section = section_of(&item);
+        dirty[section as usize] = true;
+        section_vec_mut(discography, section).push(item);
+        added += 1;
+    }
+
+    const ALL_SECTIONS: [Section; 8] = [
+        Section::Albums,
+        Section::Eps,
+        Section::Singles,
+        Section::Live,
+        Section::Compilations,
+        Section::Soundtracks,
+        Section::Remixes,
+        Section::Other,
+    ];
+    for (idx, section) in ALL_SECTIONS.into_iter().enumerate() {
+        if dirty[idx] {
+            sort_release_groups(section_vec_mut(discography, section));
+        }
+    }
+    added
+}
+
+pub fn release_group_item(rg: ReleaseGroup) -> ReleaseGroupItem {
     let cover_art_url = format!("{CAA_RG}{}/front-250", rg.id);
     ReleaseGroupItem {
         cover_art_url,
@@ -155,15 +226,16 @@ fn release_group_item(rg: ReleaseGroup) -> ReleaseGroupItem {
 }
 
 /// Sections the discography is split into, in response field order.
+#[derive(Clone, Copy)]
 enum Section {
-    Albums,
-    Eps,
-    Singles,
-    Live,
-    Compilations,
-    Soundtracks,
-    Remixes,
-    Other,
+    Albums = 0,
+    Eps = 1,
+    Singles = 2,
+    Live = 3,
+    Compilations = 4,
+    Soundtracks = 5,
+    Remixes = 6,
+    Other = 7,
 }
 
 /// Any secondary type moves the item out of the studio sections; known
@@ -190,13 +262,11 @@ fn section_of(rg: &ReleaseGroupItem) -> Section {
     }
 }
 
-pub fn edition_from_release(release: Release, master_id: &str) -> Edition {
+pub fn edition_from_release(release: Release) -> Edition {
     Edition {
-        is_master: release.id == master_id,
         date: release.date.map(|date| date.0),
         id: release.id,
         title: release.title,
-        status: release.status.as_ref().and_then(enum_string),
         country: release.country,
         format: release
             .media
@@ -211,11 +281,10 @@ pub fn build_editions_page(
     releases: Vec<Release>,
     total: usize,
     offset: usize,
-    master_id: &str,
 ) -> EditionsPage {
     let mut editions: Vec<Edition> = releases
         .into_iter()
-        .map(|release| edition_from_release(release, master_id))
+        .map(edition_from_release)
         .collect();
     editions.sort_by(|a, b| {
         (a.date.is_none(), &a.date, &a.id).cmp(&(b.date.is_none(), &b.date, &b.id))
@@ -232,12 +301,9 @@ pub fn build_release(
     editions: Vec<Release>,
     editions_total: usize,
     chosen: Release,
-    master_id: String,
 ) -> ReleaseResponse {
     let release_group = ReleaseGroupSummary {
-        cover_art_url: format!("{CAA_RG}{}/front-250", rg.id),
         id: rg.id,
-        title: rg.title,
         primary_type: rg.primary_type.as_ref().and_then(enum_string),
         secondary_types: rg.secondary_types.iter().filter_map(enum_string).collect(),
         first_release_date: rg.first_release_date.map(|date| date.0),
@@ -245,18 +311,14 @@ pub fn build_release(
 
     let mut editions: Vec<Edition> = editions
         .into_iter()
-        .map(|release| edition_from_release(release, &master_id))
+        .map(edition_from_release)
         .collect();
     editions.sort_by(|a, b| {
         (a.date.is_none(), &a.date, &a.id).cmp(&(b.date.is_none(), &b.date, &b.id))
     });
     let editions_total = editions_total.max(editions.len());
 
-    let release_id = if chosen.id.is_empty() {
-        master_id.clone()
-    } else {
-        chosen.id
-    };
+    let release_id = chosen.id;
     let artist_credit = typed_credit(chosen.artist_credit.as_deref());
     let release = ReleaseDetails {
         cover_art_url: format!("{CAA_RELEASE}{release_id}/front-500"),
@@ -296,13 +358,6 @@ pub fn build_release(
                     .into_iter()
                     .flatten()
                     .map(|track| Track {
-                        recording_id: track
-                            .recording
-                            .as_ref()
-                            .map(|recording| recording.id.clone())
-                            .unwrap_or_default(),
-                        id: track.id,
-                        position: Some(u64::from(track.position)),
                         number: Some(track.number),
                         title: track.title,
                         length: track.length.map(u64::from).or_else(|| {
@@ -322,7 +377,6 @@ pub fn build_release(
         release_group,
         editions,
         editions_total,
-        master_release_id: master_id,
     }
 }
 
@@ -363,21 +417,6 @@ pub fn pick_master(
         .map(|edition| edition.id.clone())
 }
 
-pub fn pick_first_release(editions: &[Release]) -> Option<String> {
-    editions
-        .iter()
-        .filter_map(|release| Some((release.date.as_ref()?.0.as_str(), release.id.as_str())))
-        .min()
-        .map(|(_, id)| id.to_string())
-        .or_else(|| {
-            editions
-                .iter()
-                .map(|release| release.id.as_str())
-                .min()
-                .map(str::to_owned)
-        })
-}
-
 /// Approximate day number; good enough for comparing dates by distance.
 fn to_days(s: &str) -> Option<i64> {
     let mut parts = s.split('-');
@@ -398,12 +437,6 @@ pub fn artist_hit(v: Artist) -> ArtistHit {
         aliases,
         disambiguation: non_empty(&v.disambiguation),
         country: v.country,
-        tags: v
-            .tags
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tag| tag.name)
-            .collect(),
     }
 }
 
@@ -411,11 +444,9 @@ pub fn release_group_hit(v: ReleaseGroup) -> ReleaseGroupHit {
     let id = v.id;
     ReleaseGroupHit {
         cover_art_url: format!("{CAA_RG}{id}/front-250"),
-        release_group_id: Some(id.clone()),
         id,
         title: v.title,
         artist_credit: typed_credit(v.artist_credit.as_deref()),
-        primary_type: v.primary_type.as_ref().and_then(enum_string),
         first_release_date: v.first_release_date.map(|date| date.0),
     }
 }
@@ -531,6 +562,31 @@ pub struct RawReviewVotes {
     pub negative: Option<u64>,
 }
 
+pub(crate) fn normalize_star_rating(raw: u64) -> Option<u8> {
+    match raw {
+        1..=5 => Some(raw as u8),
+        6..=100 => Some(((raw as f64) / 20.0).round().clamp(1.0, 5.0) as u8),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_review_votes(
+    votes: Option<(Option<u64>, Option<u64>)>,
+    positive_fallback: Option<u64>,
+    negative_fallback: Option<u64>,
+) -> (u64, u64) {
+    match votes {
+        Some((pos, neg)) => (
+            pos.or(positive_fallback).unwrap_or(0),
+            neg.or(negative_fallback).unwrap_or(0),
+        ),
+        None => (
+            positive_fallback.unwrap_or(0),
+            negative_fallback.unwrap_or(0),
+        ),
+    }
+}
+
 pub fn build_reviews(
     payload: CritiqueBrainzReviewsPayload,
     default_limit: usize,
@@ -566,27 +622,18 @@ pub fn build_reviews(
                 .and_then(|u| u.display_name)
                 .and_then(non_empty_owned)
                 .unwrap_or_else(|| "Anonymous".into());
-            let rating = item.rating.and_then(|raw| match raw {
-                1..=5 => Some(raw as u8),
-                6..=100 => Some(((raw as f64) / 20.0).round().clamp(1.0, 5.0) as u8),
-                _ => None,
-            });
+            let rating = item.rating.and_then(normalize_star_rating);
             let published_on = item
                 .published_on
                 .or(item.created)
                 .and_then(|raw| non_empty_owned(raw).map(|s| format_review_date(&s)));
             let source = item.source.and_then(non_empty_owned);
             let source_url = item.source_url.and_then(non_empty_owned);
-            let (positive_votes, negative_votes) = match item.votes {
-                Some(votes) => (
-                    votes.positive.or(item.votes_positive_count).unwrap_or(0),
-                    votes.negative.or(item.votes_negative_count).unwrap_or(0),
-                ),
-                None => (
-                    item.votes_positive_count.unwrap_or(0),
-                    item.votes_negative_count.unwrap_or(0),
-                ),
-            };
+            let (positive_votes, negative_votes) = extract_review_votes(
+                item.votes.map(|v| (v.positive, v.negative)),
+                item.votes_positive_count,
+                item.votes_negative_count,
+            );
 
             Some(ReviewItem {
                 id,
@@ -611,7 +658,7 @@ pub fn build_reviews(
     }
 }
 
-fn format_review_date(raw: &str) -> String {
+pub(crate) fn format_review_date(raw: &str) -> String {
     let trimmed = raw.trim();
     let after_weekday = trimmed.split_once(", ").map_or(trimmed, |(_, rest)| rest);
     let mut parts = after_weekday.split_whitespace();
@@ -622,8 +669,16 @@ fn format_review_date(raw: &str) -> String {
     {
         return format!("{day} {month} {year}");
     }
-    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
-        return trimmed[..10].to_owned();
+    if let Some(prefix) = trimmed.get(..10) {
+        let bytes = prefix.as_bytes();
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return prefix.to_owned();
+        }
     }
     trimmed.to_owned()
 }
@@ -733,7 +788,6 @@ mod tests {
         let mut artist = Artist {
             id: "person".into(),
             name: "Penny McCleery".into(),
-            sort_name: "McCleery, Penny".into(),
             country: Some("GB".into()),
             life_span: Some(MbLifeSpan {
                 begin: Some(DateString::from("1970")),
@@ -780,7 +834,7 @@ mod tests {
             ),
             relation(target("d", "Founded"), "founded", "forward", None, None),
         ]);
-        let a = build_artist(artist, Vec::new());
+        let a = build_artist(artist, Vec::new(), 0);
         assert_eq!(a.life_span.unwrap().begin.as_deref(), Some("1970"));
         assert_eq!(a.genres, ["electronic"]);
         assert_eq!(
@@ -994,5 +1048,72 @@ mod tests {
             ],
         );
         assert_eq!(cleaned, vec!["On a Friday", "レディオヘッド"]);
+    }
+
+    #[test]
+    fn rejoining_band_member_only_appears_in_current_members() {
+        use musicbrainz_rs::entity::{
+            date_string::DateString,
+            relations::{Relation, RelationContent},
+        };
+
+        let make_rel = |ended: bool, begin: &str, end: Option<&str>| Relation {
+            end: end.map(DateString::from),
+            attributes: None,
+            content: RelationContent::Artist(Box::new(Artist {
+                id: "m1".into(),
+                name: "Returning Member".into(),
+                ..Default::default()
+            })),
+            attribute_values: None,
+            attribute_ids: None,
+            target_type: Some("artist".into()),
+            target_credit: None,
+            source_credit: None,
+            ended: Some(ended),
+            type_id: String::new(),
+            begin: Some(DateString::from(begin)),
+            direction: "backward".into(),
+            relation_type: "member of band".into(),
+            ordering_key: None,
+        };
+
+        // Active stint returned BEFORE earlier ended stint.
+        let artist = Artist {
+            id: "band-1".into(),
+            name: "The Band".into(),
+            relations: Some(vec![
+                make_rel(false, "2020", None),
+                make_rel(true, "2001", Some("2005")),
+            ]),
+            ..Default::default()
+        };
+
+        let built = build_artist(artist, Vec::new(), 0);
+        assert_eq!(built.members.len(), 1);
+        assert_eq!(built.members[0].id, "m1");
+        assert!(built.former_members.is_empty());
+    }
+
+    #[test]
+    fn format_review_date_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(format_review_date("2024-01-0é"), "2024-01-0é");
+        assert_eq!(format_review_date("2024-01-05T12:00:00Z"), "2024-01-05");
+    }
+
+    #[test]
+    fn merge_discography_dedups_and_resorts_sections() {
+        let mut disco = group_discography(vec![rg("1", "Debut", Some("Album"), &[], Some("2001"))]);
+        let added = merge_discography(
+            &mut disco,
+            vec![
+                release_group_item(rg("1", "Debut", Some("Album"), &[], Some("2001"))),
+                release_group_item(rg("2", "Follow-up", Some("Album"), &[], Some("2010"))),
+                release_group_item(rg("3", "New Single", Some("Single"), &[], Some("2012"))),
+            ],
+        );
+        assert_eq!(added, 2);
+        assert_eq!(ids(&disco.albums), vec!["2", "1"]);
+        assert_eq!(ids(&disco.singles), vec!["3"]);
     }
 }
