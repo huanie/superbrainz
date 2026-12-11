@@ -134,6 +134,8 @@ pub struct ArtistReleaseGroupsPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Track {
+    #[serde(default)]
+    pub recording_id: Option<String>,
     pub number: Option<String>,
     pub title: String,
     pub length: Option<u64>,

@@ -1,6 +1,7 @@
 mod artist;
 mod charts;
 mod home;
+mod playlist_detail;
 mod release;
 mod search;
 
@@ -11,6 +12,7 @@ use nsh_core::prelude::*;
 pub use artist::artist;
 pub use charts::charts;
 pub use home::home;
+pub use playlist_detail::{all_songs, imported, playlist_detail};
 pub use release::release;
 pub use search::search;
 

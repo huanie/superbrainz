@@ -21,6 +21,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     effect(features::auth::restore_sessions);
     effect(features::ratings::sync_with_auth);
+    effect(features::playlists::ensure_loaded);
 
     let content = || {
         view()

@@ -22,6 +22,8 @@ pub fn shell() -> impl IntoElement {
                 .child(ui::tabs::workspace_tabs(render_tab_panel)),
         )
         .child(ui::player_dock::player_dock())
+        .child(ui::playlist_dialog::playlist_dialog_host())
+        .child(ui::toast::toast_host())
 }
 
 fn register_tab_shortcuts() {
@@ -57,6 +59,9 @@ fn render_tab_panel(tab_id: SharedString) -> AnyElement {
                 let screen = match entry.get_untracked().route {
                     Route::Home => pages::home(),
                     Route::Charts => pages::charts(),
+                    Route::Imported => pages::imported(),
+                    Route::Playlist(id) => pages::playlist_detail(tab_id.clone(), id),
+                    Route::AllSongs => pages::all_songs(tab_id.clone()),
                     Route::Search(query, target, filters) => {
                         pages::search(tab_id.clone(), query, target, *filters)
                     }

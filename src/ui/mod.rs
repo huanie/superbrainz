@@ -5,11 +5,14 @@ pub mod discography;
 pub mod markdown_editor;
 pub mod motion;
 pub mod player_dock;
+pub mod playlist_dialog;
+pub mod playlist_menu;
 pub mod rating;
 pub mod search_bar;
 pub mod select;
 pub mod sidebar;
 pub mod tabs;
+pub mod toast;
 
 pub use select::{filter_searchable_select, filter_select, search_target};
 
@@ -319,17 +322,12 @@ pub fn page_error(
         )
 }
 
-/// Wires a styled `View` as a button that opens in the active tab on click, or
-/// in a new tab on `Cmd+click` (macOS) / `Ctrl+click` (Windows, Linux),
-/// middle-click, or right-click → *Open in New Tab*.
-pub fn new_tab_trigger(
+fn wire_new_tab_trigger(
     trigger: View,
     label: impl IntoReactive<SharedString>,
     on_open: impl Fn(bool) + Clone + 'static,
-) -> impl IntoElement {
+) -> View {
     let middle_open = on_open.clone();
-    let menu_open = on_open.clone();
-    let menu_items = vec![MenuItem::new("Open in New Tab").on_select(move || menu_open(true))];
     trigger
         .role(AccessibilityRole::Button)
         .focusable(true)
@@ -348,13 +346,36 @@ pub fn new_tab_trigger(
                 middle_open(true);
             }
         })
-        .on_context_menu(move |event: &ContextMenuEvent| {
-            let items = menu_items.clone();
-            let pos = event.page_position;
-            spawn(async move {
-                let _ = popup_menu_at(items, pos).await;
-            });
-        })
+}
+
+/// Wires a styled `View` as a button that opens in the active tab on click, or
+/// in a new tab on `Cmd+click` (macOS) / `Ctrl+click` (Windows, Linux) or middle-click,
+/// leaving right-click context menu handling to an enclosing row container.
+pub fn new_tab_trigger_without_context_menu(
+    trigger: View,
+    label: impl IntoReactive<SharedString>,
+    on_open: impl Fn(bool) + Clone + 'static,
+) -> impl IntoElement {
+    wire_new_tab_trigger(trigger, label, on_open)
+}
+
+/// Wires a styled `View` as a button that opens in the active tab on click, or
+/// in a new tab on `Cmd+click` (macOS) / `Ctrl+click` (Windows, Linux),
+/// middle-click, or right-click → *Open in New Tab*.
+pub fn new_tab_trigger(
+    trigger: View,
+    label: impl IntoReactive<SharedString>,
+    on_open: impl Fn(bool) + Clone + 'static,
+) -> impl IntoElement {
+    let menu_open = on_open.clone();
+    let menu_items = vec![MenuItem::new("Open in New Tab").on_select(move || menu_open(true))];
+    wire_new_tab_trigger(trigger, label, on_open).on_context_menu(move |event: &ContextMenuEvent| {
+        let items = menu_items.clone();
+        let pos = event.page_position;
+        spawn(async move {
+            let _ = popup_menu_at(items, pos).await;
+        });
+    })
 }
 
 /// A navigable item that opens `route` in the active tab on click, or in a

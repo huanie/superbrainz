@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod catalog;
+pub mod playlists;
 pub mod ratings;
 
 use std::{

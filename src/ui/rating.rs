@@ -206,7 +206,7 @@ pub fn rating_popover(
             .rounded_md()
             .bg(move || {
                 if open_for_trigger() {
-                    theme().accent
+                    theme().muted
                 } else {
                     theme().background.opacity(0.0)
                 }
@@ -216,7 +216,12 @@ pub fn rating_popover(
     .accessibility_label(trigger_label)
     .items_center()
     .justify_center()
-    .hover(|style| style.bg(move || theme().accent))
+    .hover(move |style| {
+        style.bg(move || match variant {
+            RatingVariant::Hero => theme().accent,
+            RatingVariant::Compact => theme().muted,
+        })
+    })
     .active(|style| style.opacity(ui::motion::PRESS_SUBTLE_OPACITY))
     .transition_colors()
     .duration(ui::motion::FAST_MS)

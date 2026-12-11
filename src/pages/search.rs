@@ -2,7 +2,10 @@ use nsh_base::{nav_page, theme};
 use nsh_core::prelude::*;
 
 use crate::{
-    features::catalog::{self, countries, types::*},
+    features::{
+        catalog::{self, countries, types::*},
+        playlists::SongInput,
+    },
     nav::{self, Route},
     pages::PagedList,
     ui,
@@ -638,51 +641,118 @@ fn release_row_view(
     title: impl Fn() -> SharedString + Clone + 'static,
     artist_credit: impl Fn() -> SharedString + Clone + 'static,
     date: impl Fn() -> SharedString + Clone + 'static,
+    menu_key: impl Fn() -> Option<SharedString> + Clone + 'static,
     on_open: impl Fn(bool) + Clone + 'static,
+    on_menu: impl Fn(Point<Points>) + Clone + 'static,
 ) -> impl IntoElement {
     let cover_title = title.clone();
     let label = title.clone();
-    ui::new_tab_trigger(
-        interactive_row()
-            .gap_3()
-            .child(ui::reactive_cover(cover_url, cover_title, 48.0))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap_1()
-                    .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
-                    .child(
-                        text(artist_credit)
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .child(
-                        text(date)
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    ),
+    let a11y_title = title.clone();
+    let key_for_bg = menu_key.clone();
+    let on_menu_for_row = on_menu.clone();
+    let is_menu_open = move || {
+        key_for_bg()
+            .is_some_and(|k| ui::playlist_menu::is_menu_open(k.as_ref()))
+    };
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_3()
+        .rounded_md()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .group()
+        .style_when(is_menu_open, |s| s.bg(move || theme().accent))
+        .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.bg(move || theme().muted))
+        .transition_colors()
+        .duration(ui::motion::FAST_MS)
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            on_menu_for_row(event.page_position);
+        })
+        .child(
+            view().flex_1().min_w(px(0.0)).child(
+                ui::new_tab_trigger_without_context_menu(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .rounded_md()
+                        .focus_visible(ui::focus_ring)
+                        .child(ui::reactive_cover(cover_url, cover_title, 48.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_1()
+                                .child(
+                                    text(title)
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    text(artist_credit)
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(date)
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        ),
+                    label,
+                    on_open,
+                ),
             ),
-        label,
-        on_open,
-    )
+        )
+        .child(ui::playlist_menu::row_more_button(
+            menu_key,
+            move || SharedString::from(format!("More actions for {}", a11y_title())),
+            on_menu,
+        ))
 }
 
 fn release_row(release: ReleaseGroupHit) -> impl IntoElement {
     let id = release.id;
     let cover_url = SharedString::from(release.cover_art_url);
-    let title = SharedString::from(release.title);
+    let title = SharedString::from(release.title.clone());
+    let title_for_menu = release.title;
     let artist_credit = SharedString::from(release.artist_credit);
     let date = release
         .first_release_date
         .map(SharedString::from)
         .unwrap_or_else(|| SharedString::from("Date unknown"));
+    let id_for_key = id.clone();
+    let id_for_open = id.clone();
+    let menu_key = SharedString::from(format!("search-release:{id_for_key}"));
+    let key_for_fn = menu_key.clone();
     release_row_view(
         move || cover_url.clone(),
         move || title.clone(),
         move || artist_credit.clone(),
         move || date.clone(),
-        move |in_new_tab| nav::open_route(Route::ReleaseGroup(id.clone()), in_new_tab),
+        move || Some(key_for_fn.clone()),
+        move |in_new_tab| nav::open_route(Route::ReleaseGroup(id_for_open.clone()), in_new_tab),
+        move |at| {
+            ui::playlist_menu::open_album_menu(
+                ui::playlist_menu::AlbumMenuTarget::ReleaseGroup {
+                    rg_id: id.clone(),
+                    title: title_for_menu.clone(),
+                },
+                Some(Route::ReleaseGroup(id.clone())),
+                Some(menu_key.clone()),
+                at,
+            );
+        },
     )
 }
 
@@ -715,11 +785,20 @@ fn release_cell(item: Memo<Option<SearchItem>>) -> impl IntoElement {
             _ => SharedString::default(),
         })
     });
+    let menu_key = computed(move || {
+        item.with(|entry| match entry {
+            Some(SearchItem::Release(release)) => {
+                Some(SharedString::from(format!("search-release:{}", release.id)))
+            }
+            _ => None,
+        })
+    });
     release_row_view(
         move || cover_url.get(),
         move || title.get(),
         move || artist_credit.get(),
         move || date.get(),
+        move || menu_key.get(),
         move |in_new_tab| {
             let id = item.with_untracked(|entry| match entry {
                 Some(SearchItem::Release(release)) => Some(release.id.clone()),
@@ -727,6 +806,26 @@ fn release_cell(item: Memo<Option<SearchItem>>) -> impl IntoElement {
             });
             if let Some(id) = id {
                 nav::open_route(Route::ReleaseGroup(id), in_new_tab);
+            }
+        },
+        move |at| {
+            let info = item.with_untracked(|entry| match entry {
+                Some(SearchItem::Release(release)) => {
+                    Some((release.id.clone(), release.title.clone()))
+                }
+                _ => None,
+            });
+            if let Some((rg_id, album_title)) = info {
+                let key = SharedString::from(format!("search-release:{rg_id}"));
+                ui::playlist_menu::open_album_menu(
+                    ui::playlist_menu::AlbumMenuTarget::ReleaseGroup {
+                        rg_id: rg_id.clone(),
+                        title: album_title,
+                    },
+                    Some(Route::ReleaseGroup(rg_id)),
+                    Some(key),
+                    at,
+                );
             }
         },
     )
@@ -748,39 +847,89 @@ fn recording_row_view(
     title: impl Fn() -> SharedString + Clone + 'static,
     subtitle: impl Fn() -> SharedString + Clone + 'static,
     duration: impl Fn() -> Option<SharedString> + Clone + 'static,
+    menu_key: impl Fn() -> Option<SharedString> + Clone + 'static,
     on_open: impl Fn(bool) + Clone + 'static,
+    on_menu: impl Fn(Point<Points>) + Clone + 'static,
 ) -> impl IntoElement {
     let label = title.clone();
+    let a11y_title = title.clone();
     let has_duration = duration.clone();
-    ui::new_tab_trigger(
-        interactive_row()
-            .justify_between()
-            .gap_4()
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap_1()
-                    .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
-                    .child(
-                        text(subtitle)
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            )
-            .child(when(
-                move || has_duration().is_some(),
-                move || {
-                    let duration = duration.clone();
-                    text(move || duration().unwrap_or_default())
-                        .tabular_nums()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                },
-            )),
-        label,
-        on_open,
-    )
+    let key_for_bg = menu_key.clone();
+    let on_menu_for_row = on_menu.clone();
+    let is_menu_open = move || {
+        key_for_bg()
+            .is_some_and(|k| ui::playlist_menu::is_menu_open(k.as_ref()))
+    };
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_3()
+        .rounded_md()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .group()
+        .style_when(is_menu_open, |s| s.bg(move || theme().accent))
+        .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.bg(move || theme().muted))
+        .transition_colors()
+        .duration(ui::motion::FAST_MS)
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            on_menu_for_row(event.page_position);
+        })
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(ui::new_tab_trigger_without_context_menu(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .w_full()
+                        .rounded_md()
+                        .justify_between()
+                        .gap_4()
+                        .focus_visible(ui::focus_ring)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_1()
+                                .child(
+                                    text(title)
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(when(
+                            move || has_duration().is_some(),
+                            move || {
+                                let duration = duration.clone();
+                                text(move || duration().unwrap_or_default())
+                                    .tabular_nums()
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        )),
+                    label,
+                    on_open,
+                )),
+        )
+        .child(ui::playlist_menu::row_more_button(
+            menu_key,
+            move || SharedString::from(format!("More actions for {}", a11y_title())),
+            on_menu,
+        ))
 }
 
 fn format_recording_subtitle(artist_credit: &str, release_title: Option<&str>) -> SharedString {
@@ -794,6 +943,9 @@ fn format_recording_subtitle(artist_credit: &str, release_title: Option<&str>) -
 }
 
 fn recording_row(recording: RecordingHit) -> impl IntoElement {
+    let song = SongInput::from_recording_hit(&recording);
+    let menu_key = SharedString::from(format!("search-rec:{}", recording.id));
+    let key_for_fn = menu_key.clone();
     let title = SharedString::from(recording.title.clone());
     let subtitle = format_recording_subtitle(
         &recording.artist_credit,
@@ -801,14 +953,26 @@ fn recording_row(recording: RecordingHit) -> impl IntoElement {
     );
     let duration = recording.length.map(format_track_length);
     let route = recording_route(&recording);
+    let route_for_open = route.clone();
     recording_row_view(
         move || title.clone(),
         move || subtitle.clone(),
         move || duration.clone(),
+        move || Some(key_for_fn.clone()),
         move |in_new_tab| {
-            if let Some(route) = route.clone() {
+            if let Some(route) = route_for_open.clone() {
                 nav::open_route(route, in_new_tab);
             }
+        },
+        move |at| {
+            ui::playlist_menu::open_track_menu(
+                song.clone(),
+                None,
+                route.clone(),
+                None,
+                Some(menu_key.clone()),
+                at,
+            );
         },
     )
 }
@@ -834,10 +998,19 @@ fn recording_cell(item: Memo<Option<SearchItem>>) -> impl IntoElement {
             _ => None,
         })
     });
+    let menu_key = computed(move || {
+        item.with(|entry| match entry {
+            Some(SearchItem::Recording(rec)) => {
+                Some(SharedString::from(format!("search-rec:{}", rec.id)))
+            }
+            _ => None,
+        })
+    });
     recording_row_view(
         move || title.get(),
         move || subtitle.get(),
         move || duration.get(),
+        move || menu_key.get(),
         move |in_new_tab| {
             let route = item.with_untracked(|entry| match entry {
                 Some(SearchItem::Recording(rec)) => recording_route(rec),
@@ -845,6 +1018,19 @@ fn recording_cell(item: Memo<Option<SearchItem>>) -> impl IntoElement {
             });
             if let Some(route) = route {
                 nav::open_route(route, in_new_tab);
+            }
+        },
+        move |at| {
+            let info = item.with_untracked(|entry| match entry {
+                Some(SearchItem::Recording(rec)) => Some((
+                    SongInput::from_recording_hit(rec),
+                    recording_route(rec),
+                    SharedString::from(format!("search-rec:{}", rec.id)),
+                )),
+                _ => None,
+            });
+            if let Some((song, route, key)) = info {
+                ui::playlist_menu::open_track_menu(song, None, route, None, Some(key), at);
             }
         },
     )

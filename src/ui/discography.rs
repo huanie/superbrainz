@@ -3,8 +3,15 @@ use std::collections::HashMap;
 use nsh_base::theme;
 use nsh_core::{element::ScrollEvent, prelude::*};
 
-use super::{focus_ring, motion, new_tab_trigger, pluralize, reactive_cover, surface};
-use crate::features::catalog::types::{ReleaseGroupItem, ReleaseGroupReviewSummary};
+use super::{
+    focus_ring, motion, new_tab_trigger_without_context_menu,
+    playlist_menu::{self, AlbumMenuTarget},
+    pluralize, reactive_cover, surface,
+};
+use crate::{
+    features::catalog::types::{ReleaseGroupItem, ReleaseGroupReviewSummary},
+    nav::Route,
+};
 
 pub const DISCOGRAPHY_ROW_HEIGHT: f32 = 72.0;
 pub const DISCOGRAPHY_VISIBLE_ROWS: usize = 5;
@@ -135,18 +142,54 @@ pub fn discography_section(
                                 })
                             });
 
+                            let menu_key = computed(move || {
+                                let id = rg_id.get();
+                                (!id.is_empty()).then(|| SharedString::from(format!("discog:{id}")))
+                            });
+                            let is_menu_open = move || {
+                                menu_key
+                                    .get()
+                                    .is_some_and(|k| playlist_menu::is_menu_open(k.as_ref()))
+                            };
+                            let open_row_menu = move |at: Point<Points>| {
+                                let info = item.with_untracked(|r| {
+                                    r.as_ref().map(|r| (r.id.clone(), r.title.clone()))
+                                });
+                                if let Some((id, album_title)) = info {
+                                    let key = SharedString::from(format!("discog:{id}"));
+                                    playlist_menu::open_album_menu(
+                                        AlbumMenuTarget::ReleaseGroup {
+                                            rg_id: id.clone(),
+                                            title: album_title,
+                                        },
+                                        Some(Route::ReleaseGroup(id)),
+                                        Some(key),
+                                        at,
+                                    );
+                                }
+                            };
+
                             view()
                                 .w_full()
                                 .h(px(DISCOGRAPHY_ROW_HEIGHT))
                                 .flex_row()
                                 .items_center()
+                                .group()
                                 .style_when(
                                     move || at.index() > 0,
                                     |row| row.border_t_1().border_color(move || theme().border),
                                 )
+                                .style_when(is_menu_open, |s| s.bg(move || theme().accent))
+                                .hover(|style| style.bg(move || theme().accent))
+                                .active(|style| style.bg(move || theme().muted))
+                                .transition_colors()
+                                .duration(motion::FAST_MS)
+                                .on_context_menu(move |event: &ContextMenuEvent| {
+                                    open_row_menu(event.page_position);
+                                })
                                 .child(
                                     view().flex_1().min_w(px(0.0)).h_full().child(
-                                        new_tab_trigger(
+                                        new_tab_trigger_without_context_menu(
                                             view()
                                                 .w_full()
                                                 .h_full()
@@ -157,10 +200,7 @@ pub fn discography_section(
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_4()
-                                                .hover(|style| style.bg(move || theme().accent))
-                                                .active(|style| style.bg(move || theme().muted))
-                                                .transition_colors()
-                                                .duration(motion::FAST_MS)
+                                                .rounded_md()
                                                 .focus_visible(focus_ring)
                                                 .child(
                                                     view()
@@ -213,14 +253,28 @@ pub fn discography_section(
                                     ),
                                 )
                                 .child(
-                                    view().flex_shrink_0().pr_3().child(
-                                        super::rating::discography_rating_button(
+                                    view()
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .pr_3()
+                                        .child(super::rating::discography_rating_button(
                                             move || rg_id.get(),
                                             move || title.get(),
                                             open_rg_id,
                                             hover_star,
-                                        ),
-                                    ),
+                                        ))
+                                        .child(playlist_menu::row_more_button(
+                                            move || menu_key.get(),
+                                            move || {
+                                                SharedString::from(format!(
+                                                    "More actions for {}",
+                                                    title.get()
+                                                ))
+                                            },
+                                            open_row_menu,
+                                        )),
                                 )
                         })
                         .viewport(ListViewport::Parent)

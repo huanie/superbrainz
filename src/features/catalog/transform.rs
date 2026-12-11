@@ -358,6 +358,7 @@ pub fn build_release(
                     .into_iter()
                     .flatten()
                     .map(|track| Track {
+                        recording_id: track.recording.as_ref().map(|r| r.id.clone()),
                         number: Some(track.number),
                         title: track.title,
                         length: track.length.map(u64::from).or_else(|| {

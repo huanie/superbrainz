@@ -13,8 +13,8 @@ nsh run
 platform data directory; MusicBrainz remains canonical.
 
 The native slice includes search, artist and release/release-group details,
-charts placeholder, sidebar navigation, and an inert player dock. Charts,
-playlists and playback are not implemented.
+playlists and virtual All songs, charts placeholder, sidebar navigation, and an
+inert player dock. Charts placeholder and playback are not implemented.
 
 ## Disclaimer
 

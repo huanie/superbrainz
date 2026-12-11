@@ -7,9 +7,10 @@ use crate::{
         catalog::{
             self,
             types::{
-                AverageRating, Disc, Edition, ReleaseDetails, ReleaseGroupSummary, ReviewSort,
+                AverageRating, Edition, ReleaseDetails, ReleaseGroupSummary, ReviewSort,
             },
         },
+        playlists::SongInput,
         ratings,
     },
     nav::{self, Route},
@@ -253,13 +254,22 @@ fn release_view(
                                         move || {
                                             data.with(|value| {
                                                 value
-                                                    .map(|r| (r.release.id.clone(), r.release.discs.clone()))
+                                                    .map(|r| {
+                                                        (
+                                                            r.release.id.clone(),
+                                                            r.release.clone(),
+                                                            r.release_group.clone(),
+                                                        )
+                                                    })
                                                     .into_iter()
                                                     .collect::<Vec<_>>()
                                             })
                                         },
-                                        |(id, _)| id.clone(),
-                                        move |entry, _| tracklist(entry.get_untracked().1),
+                                        |(id, _, _)| id.clone(),
+                                        move |entry, _| {
+                                            let (_, release, release_group) = entry.get_untracked();
+                                            tracklist(release, release_group)
+                                        },
                                     )),
                             )
                             .child(
@@ -321,8 +331,13 @@ fn release_hero(
     release_group: ReleaseGroupSummary,
     headline_rating: Memo<Option<Option<AverageRating>>>,
 ) -> impl IntoElement {
-    let rg_id = SharedString::from(release_group.id);
+    let rg_id = SharedString::from(release_group.id.clone());
     let release_title = SharedString::from(release.title.clone());
+    let release_songs = SongInput::from_release(&release, &release_group);
+    let hero_title = release.title.clone();
+    let hero_title_menu = hero_title.clone();
+    let hero_songs_menu = release_songs.clone();
+    let add_btn_ref = element_ref();
     let date = release
         .date
         .as_deref()
@@ -379,6 +394,17 @@ fn release_hero(
         .border_b_1()
         .border_color(move || theme().border)
         .pb_7()
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            ui::playlist_menu::open_album_menu(
+                ui::playlist_menu::AlbumMenuTarget::LoadedRelease {
+                    title: hero_title_menu.clone(),
+                    songs: hero_songs_menu.clone(),
+                },
+                None,
+                None,
+                event.page_position,
+            );
+        })
         .child(ui::cover(
             release.cover_art_url.clone(),
             release.title.clone(),
@@ -446,12 +472,35 @@ fn release_hero(
                         .child(ui::rating::release_rating_button(
                             move || rg_id.clone(),
                             move || release_title.clone(),
-                        )),
+                        ))
+                        .child({
+                            let a11y_label = format!("Add {hero_title} to playlist");
+                            ui::outline_button("Add to playlist", move || {
+                                let title = hero_title.clone();
+                                let songs = release_songs.clone();
+                                ui::playlist_menu::open_menu_below(add_btn_ref, move |pos| {
+                                    ui::playlist_menu::open_album_menu(
+                                        ui::playlist_menu::AlbumMenuTarget::LoadedRelease {
+                                            title,
+                                            songs,
+                                        },
+                                        None,
+                                        None,
+                                        pos,
+                                    );
+                                });
+                            })
+                            .element_ref(&add_btn_ref)
+                            .accessibility_label(a11y_label)
+                            .h_7()
+                            .px_2p5()
+                        }),
                 ),
         )
 }
 
-fn tracklist(discs: Vec<Disc>) -> impl IntoElement {
+fn tracklist(release: ReleaseDetails, release_group: ReleaseGroupSummary) -> impl IntoElement {
+    let discs = release.discs.clone();
     let track_count = discs.iter().map(|disc| disc.tracks.len()).sum::<usize>();
     let multi_disc = discs.len() > 1;
     let duration = discs
@@ -474,8 +523,11 @@ fn tracklist(discs: Vec<Disc>) -> impl IntoElement {
                 ))),
         )
         .children(discs.into_iter().map(move |disc| {
-            let disc_position = disc.position.unwrap_or(1);
+            let disc_position_opt = disc.position;
+            let disc_position = disc_position_opt.unwrap_or(1);
             let disc_title = disc.title;
+            let release = release.clone();
+            let release_group = release_group.clone();
             view()
                 .gap_1()
                 .child(multi_disc.then(|| {
@@ -485,19 +537,31 @@ fn tracklist(discs: Vec<Disc>) -> impl IntoElement {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().muted_foreground)
                 }))
-                .children(disc.tracks.into_iter().map(|track| {
-                    view()
+                .children(disc.tracks.into_iter().map(move |track| {
+                    let song_input = SongInput::from_release_track(
+                        &release,
+                        &release_group,
+                        disc_position_opt,
+                        &track,
+                    );
+                    let track_title = track.title.clone();
+                    let row = view()
                         .flex_row()
-                        .items_baseline()
+                        .items_center()
                         .gap_3()
                         .px_2()
-                        .py_3()
+                        .py_2p5()
+                        .rounded_md()
                         .border_b_1()
                         .border_color(move || theme().border)
-                        .hover(|style| style.bg(move || theme().muted))
+                        .group()
+                        .hover(|style| style.bg(move || theme().accent))
+                        .transition_colors()
+                        .duration(ui::motion::FAST_MS)
                         .child(
                             text(track.number.unwrap_or_default())
                                 .w(px(32.0))
+                                .tabular_nums()
                                 .text_sm()
                                 .text_color(move || theme().muted_foreground),
                         )
@@ -510,9 +574,49 @@ fn tracklist(discs: Vec<Disc>) -> impl IntoElement {
                         )
                         .child(
                             text(track.length.map(format_duration).unwrap_or_default())
+                                .tabular_nums()
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground),
+                        );
+
+                    if let Some(song) = song_input {
+                        let menu_key = SharedString::from(format!("release-track:{}", song.song_key));
+                        let key_for_bg = menu_key.clone();
+                        let key_for_more = menu_key.clone();
+                        let key_for_open = menu_key.clone();
+                        let song_for_row = song.clone();
+                        let song_for_btn = song;
+                        row.style_when(
+                            move || ui::playlist_menu::is_menu_open(key_for_bg.as_ref()),
+                            |s| s.bg(move || theme().accent),
                         )
+                        .on_context_menu(move |event: &ContextMenuEvent| {
+                            ui::playlist_menu::open_track_menu(
+                                song_for_row.clone(),
+                                None,
+                                None,
+                                None,
+                                Some(menu_key.clone()),
+                                event.page_position,
+                            );
+                        })
+                        .child(ui::playlist_menu::row_more_button(
+                            move || Some(key_for_more.clone()),
+                            move || SharedString::from(format!("More actions for {track_title}")),
+                            move |at| {
+                                ui::playlist_menu::open_track_menu(
+                                    song_for_btn.clone(),
+                                    None,
+                                    None,
+                                    None,
+                                    Some(key_for_open.clone()),
+                                    at,
+                                );
+                            },
+                        ))
+                    } else {
+                        row.child(view().size(px(28.0)).flex_shrink_0())
+                    }
                 }))
         }))
         .child((track_count == 0).then(|| ui::body("No tracklist is available for this release.")))

@@ -9,6 +9,9 @@ const MAX_HISTORY_ENTRIES: usize = 100;
 pub enum Route {
     Home,
     Charts,
+    Imported,
+    Playlist(String),
+    AllSongs,
     Search(
         String,
         crate::features::catalog::types::Target,
@@ -186,6 +189,13 @@ impl TabManager {
         match current {
             None | Some(Route::Home) => SharedString::from("Home"),
             Some(Route::Charts) => SharedString::from("Charts"),
+            Some(Route::Imported) => SharedString::from("Imported"),
+            Some(Route::AllSongs) => SharedString::from("All songs"),
+            Some(route @ Route::Playlist(_)) => self
+                .route_titles
+                .get(route)
+                .cloned()
+                .unwrap_or_else(|| SharedString::from("Playlist")),
             Some(Route::Search(query, target, _)) => {
                 let query = query.trim();
                 let prefix = match target {
@@ -739,6 +749,9 @@ mod tests {
         };
 
         assert_eq!(title_for(Route::Home), "Home");
+        assert_eq!(title_for(Route::Imported), "Imported");
+        assert_eq!(title_for(Route::AllSongs), "All songs");
+        assert_eq!(title_for(Route::Playlist("p1".into())), "Playlist");
         assert_eq!(
             title_for(Route::Search("radiohead".into(), Target::All, Box::default())),
             "Search: radiohead"
